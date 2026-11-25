@@ -6,6 +6,8 @@ overrides:
   # Patched transitive dependencies while this project is on Prisma 6.
   '@prisma/config>deepmerge-ts': 8.0.0
   '@prisma/config>effect': 3.22.1
+  # 2.1.8 requires Node 24.12, while the server supports Node 22.
+  'firebase-admin>@firebase/database-compat': 2.1.7
 onlyBuiltDependencies:
   - '@prisma/client'
   - '@prisma/engines'

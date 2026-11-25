@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
-import { lockActiveAccount } from "./account-lock.ts";
-import { hashPassword, verifyPassword } from "./passwords.ts";
-import { HttpError, validatePassword, type AuthContext } from "./service.ts";
+import { findActiveSession, lockActiveAccount, markAccountChanged } from "./account-lock.ts";
+import { hashPassword } from "./passwords.ts";
+import { confirmCurrentPassword, HttpError, validatePassword, type AuthContext } from "./service.ts";
 
 function codeHash(code: string) {
   return createHash("sha256").update(code).digest("hex");
@@ -12,19 +12,67 @@ function freshRecoveryCode() {
   return randomBytes(16).toString("hex");
 }
 
-async function confirmPassword(db: PrismaClient, context: AuthContext, password: string) {
-  validatePassword(password);
-  const user = await db.user.findUnique({ where: { id: context.user.id, deletedAt: null }, select: { passwordHash: true } });
-  if (!user || !(await verifyPassword(password, user.passwordHash))) throw new HttpError(401, "invalid_current_password");
-  return user.passwordHash;
+export async function lockAuthenticatedAccount(tx: Prisma.TransactionClient, context: AuthContext, passwordHash?: string) {
+  const user = await lockActiveAccount(tx, context.user.id);
+  if (!user || (passwordHash !== undefined && user.passwordHash !== passwordHash) || !await findActiveSession(tx, context)) {
+    throw new HttpError(401, "unauthorized");
+  }
+  return user;
 }
 
-async function confirmStillAuthorized(tx: Prisma.TransactionClient, context: AuthContext, passwordHash: string) {
-  const user = await lockActiveAccount(tx, context.user.id);
-  const session = await tx.userSession.findFirst({ where: {
-    id: context.sessionId, userId: context.user.id, revokedAt: null, accessExpiresAt: { gt: new Date() }, expiresAt: { gt: new Date() },
-  }, select: { id: true } });
-  if (!user || user.passwordHash !== passwordHash || !session) throw new HttpError(401, "unauthorized");
+type GoogleIdentityKey = { projectId: string; subject: string };
+export type GoogleAccountAction = "recovery_codes" | "delete_account";
+export type AccountConfirmation = string | {
+  googleProof: string;
+  consumeGoogleProof: (
+    tx: Prisma.TransactionClient, context: AuthContext, action: GoogleAccountAction, googleProof: string,
+  ) => Promise<void>;
+};
+
+async function prepareAccountConfirmation(
+  db: PrismaClient, context: AuthContext, confirmation: AccountConfirmation, action: GoogleAccountAction,
+) {
+  const passwordHash = typeof confirmation === "string" ? await confirmCurrentPassword(db, context, confirmation) : undefined;
+  return async (tx: Prisma.TransactionClient) => {
+    await lockAuthenticatedAccount(tx, context, passwordHash);
+    if (typeof confirmation !== "string") {
+      await confirmation.consumeGoogleProof(tx, context, action, confirmation.googleProof);
+    }
+  };
+}
+
+export async function lockGoogleIdentity(tx: Prisma.TransactionClient, identity: GoogleIdentityKey) {
+  // Operations that need both locks take the account lock first.
+  const lockKey = JSON.stringify(["google_auth", identity.projectId, identity.subject]);
+  await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+}
+
+export function findGoogleIdentity(tx: Prisma.TransactionClient, userId: string) {
+  return tx.googleIdentity.findUnique({ where: { userId }, select: { projectId: true, subject: true } });
+}
+
+function clearGoogleGrants(tx: Prisma.TransactionClient, userId: string, identity: GoogleIdentityKey | null) {
+  return tx.googleAuthGrant.deleteMany({ where: identity ? { OR: [{ userId }, identity] } : { userId } });
+}
+
+export async function removeGoogleLink(tx: Prisma.TransactionClient, userId: string) {
+  const identity = await findGoogleIdentity(tx, userId);
+  if (identity) await lockGoogleIdentity(tx, identity);
+  await clearGoogleGrants(tx, userId, identity);
+  if (identity) await tx.googleIdentity.delete({ where: { userId } });
+  return Boolean(identity);
+}
+
+export async function revokeAccountSessions(tx: Prisma.TransactionClient, userId: string) {
+  await tx.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+  await tx.pushToken.deleteMany({ where: { userId } });
+}
+
+export async function applyPasswordChange(tx: Prisma.TransactionClient, userId: string, passwordHash: string) {
+  await tx.user.update({ where: { id: userId }, data: { passwordHash } });
+  await revokeAccountSessions(tx, userId);
+  await tx.accountRecoveryCode.deleteMany({ where: { userId } });
+  await clearGoogleGrants(tx, userId, await findGoogleIdentity(tx, userId));
 }
 
 export function createAccountLifecycle(db: PrismaClient) {
@@ -32,24 +80,22 @@ export function createAccountLifecycle(db: PrismaClient) {
     async changePassword(context: AuthContext, currentPassword: string, newPassword: string) {
       validatePassword(newPassword);
       if (newPassword === currentPassword) throw new HttpError(400, "password_unchanged");
-      const currentHash = await confirmPassword(db, context, currentPassword);
+      const currentHash = await confirmCurrentPassword(db, context, currentPassword);
       const passwordHash = await hashPassword(newPassword);
       const userId = context.user.id;
       await db.$transaction(async tx => {
-        await confirmStillAuthorized(tx, context, currentHash);
-        await tx.user.update({ where: { id: userId }, data: { passwordHash } });
-        await tx.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
-        await tx.pushToken.deleteMany({ where: { userId } });
-        await tx.accountRecoveryCode.deleteMany({ where: { userId } });
+        await lockAuthenticatedAccount(tx, context, currentHash);
+        await applyPasswordChange(tx, userId, passwordHash);
       });
     },
 
-    async replaceRecoveryCodes(context: AuthContext, password: string) {
-      const passwordHash = await confirmPassword(db, context, password);
+    async replaceRecoveryCodes(context: AuthContext, confirmation: AccountConfirmation) {
+      const confirm = await prepareAccountConfirmation(db, context, confirmation, "recovery_codes");
       const userId = context.user.id;
       const codes = Array.from({ length: 5 }, freshRecoveryCode);
       await db.$transaction(async tx => {
-        await confirmStillAuthorized(tx, context, passwordHash);
+        await confirm(tx);
+        await markAccountChanged(tx, userId);
         await tx.accountRecoveryCode.deleteMany({ where: { userId } });
         await tx.accountRecoveryCode.createMany({ data: codes.map(code => ({ userId, codeHash: codeHash(code) })) });
       });
@@ -74,21 +120,19 @@ export function createAccountLifecycle(db: PrismaClient) {
         if (!await lockActiveAccount(tx, userId)) throw new HttpError(401, "invalid_recovery_credentials");
         const consumed = await tx.accountRecoveryCode.deleteMany({ where: { codeHash: digest, userId } });
         if (consumed.count !== 1) throw new HttpError(401, "invalid_recovery_credentials");
-        await tx.accountRecoveryCode.deleteMany({ where: { userId } });
-        await tx.user.update({ where: { id: userId }, data: { passwordHash } });
-        await tx.userSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
-        await tx.pushToken.deleteMany({ where: { userId } });
+        await applyPasswordChange(tx, userId, passwordHash);
       });
       return userId;
     },
 
-    async deleteAccount(context: AuthContext, confirmation: string, password: string) {
-      if (confirmation.trim() !== context.user.username) throw new HttpError(400, "username_confirmation_required");
-      const passwordHash = await confirmPassword(db, context, password);
+    async deleteAccount(context: AuthContext, username: string, confirmation: AccountConfirmation) {
+      if (username.trim() !== context.user.username) throw new HttpError(400, "username_confirmation_required");
+      const confirm = await prepareAccountConfirmation(db, context, confirmation, "delete_account");
       const userId = context.user.id;
       try {
         return await db.$transaction(async tx => {
-          await confirmStillAuthorized(tx, context, passwordHash);
+          await confirm(tx);
+          await removeGoogleLink(tx, userId);
           const memberships = await tx.conversationMember.findMany({
             where: { userId }, select: { conversationId: true, role: true, leftAt: true,
               conversation: { select: { kind: true } } },
@@ -130,7 +174,8 @@ export function createAccountLifecycle(db: PrismaClient) {
           return memberships.map(member => member.conversationId);
         }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 15_000 });
       } catch (error) {
-        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
+        if (error instanceof Prisma.PrismaClientKnownRequestError &&
+            (error.code === "P2034" || (error.code === "P2010" && error.meta?.code === "40001"))) {
           throw new HttpError(409, "account_changed_retry");
         }
         throw error;

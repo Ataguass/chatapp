@@ -4,11 +4,20 @@
 
 Use a dedicated release directory and the Compose project `chatapp-beta`. The web container listens on host loopback at `127.0.0.1:4300`, the API at `127.0.0.1:4080`, and the database and Redis stay on the Compose network. The public Caddy site serves the web app and forwards `/socket.io/` to the API on the same origin. Its browser password protects both paths, in addition to individual Chatapp accounts.
 
-In the release directory, create an ignored `.env.beta` with `CHAT_WEB_ORIGIN` set to the exact HTTPS URL. On a fresh release with its own empty `secrets/` directory, run:
+In the release directory, create an ignored `.env.beta` with `CHAT_WEB_ORIGIN` set to the exact HTTPS URL. On a fresh release with its own empty `secrets/` directory, run `bash infrastructure/scripts/create-compose-secrets.sh` once.
+
+Set up the beta Compose command from the release directory in each new Bash shell. Keep the Google override in `secrets/google-auth.compose.yml` on releases with Google authentication enabled, including `existing` mode.
 
 ```bash
-bash infrastructure/scripts/create-compose-secrets.sh
 compose=(docker compose --env-file .env.beta -p chatapp-beta -f docker-compose.yml -f docker-compose.beta.yml)
+if [[ -f secrets/google-auth.compose.yml ]]; then
+  compose+=(-f secrets/google-auth.compose.yml)
+fi
+```
+
+For a beta release:
+
+```bash
 "${compose[@]}" config --quiet
 "${compose[@]}" build api web
 "${compose[@]}" up -d --wait postgres redis
@@ -30,14 +39,47 @@ For a configured Coturn deployment, mount the shared secret as a separate read-o
 
 Set `SYSTEM_ADMIN_USER_IDS` only for accounts entrusted with reports and upload rules. An empty value disables all system administration access. Configure it on the API container.
 
+### Google authentication rollout
+
+Take a private beta backup and apply the checked-in migrations with `pnpm db:deploy` before starting the new API. Verify `pnpm db:drift`, password sign-in and an existing Chatapp session on the migrated release. The default `GOOGLE_AUTH_MODE=disabled` starts the API without a Firebase Auth credential.
+
+For the private beta, use the standard Google sign-in provider in Firebase Authentication for `chatapp-ataguas` on the Spark plan. Set `CHAT_WEB_ORIGIN` to the exact HTTPS origin, such as `https://chat.example.com`, and add the app hostname to Firebase Authentication's Authorized domains when configuring the browser client. [Firebase Google sign-in](https://firebase.google.com/docs/auth/web/google-signin)
+
+Create a dedicated service account for Chatapp Google authentication with the Firebase Authentication Viewer role (`roles/firebaseauth.viewer`) on the configured project. Revocation and disabled-user checks require `firebaseauth.users.get`. Keep its JSON key in a private host file readable by the API container, separate from the FCM credential. [Firebase Authentication IAM roles](https://docs.cloud.google.com/iam/docs/roles-permissions/firebaseauth)
+
+For Compose, set `GOOGLE_AUTH_MODE=existing`, `GOOGLE_AUTH_PROJECT_ID=chatapp-ataguas`, and `CHAT_GOOGLE_AUTH_HOST_FILE` to the key's absolute host path in the private `.env.beta`. Save this optional override as `secrets/google-auth.compose.yml`. Compose mounts the file secret under `/run/secrets` for the API. [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/)
+
+```yaml
+services:
+  api:
+    environment:
+      GOOGLE_AUTH_CREDENTIALS_FILE: /run/secrets/google_auth_credentials
+    secrets:
+      - google_auth_credentials
+secrets:
+  google_auth_credentials:
+    file: ${CHAT_GOOGLE_AUTH_HOST_FILE:?Set the absolute path to the Google authentication key}
+```
+
+After saving the override, run the beta Compose setup above again to load it into the current shell. Use that same command for every beta API creation or recreation, including changes to the mode, project or secret mount.
+
+```bash
+"${compose[@]}" config --quiet
+"${compose[@]}" up -d --no-build --no-deps --wait --force-recreate api
+```
+
+For a direct Node deployment, set the same mode and project and point `GOOGLE_AUTH_CREDENTIALS_FILE` at the dedicated read-only file. In the active modes the API verifies Google tokens on request. The PostgreSQL and Redis readiness checks keep their existing behavior. The expiry worker runs every minute and removes up to 100 expired grants and 100 expired replay markers per run. It releases its timer during shutdown and retries on the next interval after a failed sweep.
+
+Before opening enrollment on the beta, use an authorized test Google account in an isolated or gated test deployment to smoke-test signup, linked sign-in and recovery with live Firebase. Verify the browser's exact HTTPS origin when its client flow is available. Then set `GOOGLE_AUTH_MODE=enabled` to allow signup and new links. Switch to `existing` to pause enrollment while preserving linked sign-in and recovery. After a Google-only account exists, roll back to a build that supports `existing` mode with the current database migration.
+
 ### Back up and rehearse recovery
 
-Stop the beta web and API before a backup so the database and private media agree. Leave PostgreSQL up. Restart the beta web and API after the script completes, even if it reports an error.
+Stop the beta web and API before a backup so the database and private media agree. Leave PostgreSQL up. Use `start` to bring back the same containers with their existing configuration and mounts after the script completes, even if it reports an error.
 
 ```bash
 "${compose[@]}" stop web api
 bash infrastructure/scripts/backup-chatapp.sh chatapp-beta "$HOME/chatapp-backups"
-"${compose[@]}" up -d --no-build api web
+"${compose[@]}" start api web
 ```
 
 The backup contains a PostgreSQL archive, a media archive, and checksums. It will contain sensitive messages and password hashes once people use the app. Keep backup directories private and retain a securely stored copy off the VPS. Retain volume credentials separately. The restore script accepts only a fresh `chatapp-restore-*` project and verifies checksums and empty destinations before restoring:

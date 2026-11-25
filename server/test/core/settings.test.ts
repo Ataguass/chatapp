@@ -15,6 +15,40 @@ test("local defaults use loopback and explicit service URLs", () => {
   assert.equal(config.databaseUrl, valid.DATABASE_URL);
 });
 
+test("Google auth defaults to disabled and ignores an unmounted credential", () => {
+  assert.deepEqual(settings(valid).googleAuth, { mode: "disabled" });
+  const config = settings({
+    ...valid, GOOGLE_AUTH_MODE: "disabled", GOOGLE_AUTH_PROJECT_ID: "stale project config",
+    GOOGLE_AUTH_CREDENTIALS_FILE: join(tmpdir(), "unmounted-google-credential"),
+  });
+  assert.deepEqual(config.googleAuth, { mode: "disabled" });
+});
+
+test("active Google modes require an explicit project and dedicated credential file", () => {
+  for (const mode of ["existing", "enabled"]) {
+    const env = { ...valid, GOOGLE_AUTH_MODE: mode };
+    assert.throws(() => settings(env), /Invalid Google authentication configuration/);
+    assert.throws(() => settings({
+      ...env, GOOGLE_AUTH_PROJECT_ID: "Invalid project", GOOGLE_AUTH_CREDENTIALS_FILE: "google-auth.json",
+    }), /Invalid Google authentication configuration/);
+    assert.throws(() => settings({
+      ...env, GOOGLE_AUTH_PROJECT_ID: "chatapp-test-project", GOOGLE_AUTH_CREDENTIALS_FILE: "",
+    }), /Invalid Google authentication configuration/);
+
+    const credentialsFile = join(tmpdir(), "google-auth.json");
+    const fcmFile = join(tmpdir(), "fcm.json");
+    assert.deepEqual(settings({
+      ...env, GOOGLE_AUTH_PROJECT_ID: "chatapp-test-project", GOOGLE_AUTH_CREDENTIALS_FILE: credentialsFile,
+      FCM_PROJECT_ID: "chatapp-test-project", FCM_SERVICE_ACCOUNT_FILE: fcmFile,
+    }).googleAuth, { mode, projectId: "chatapp-test-project", credentialsFile });
+    assert.throws(() => settings({
+      ...env, GOOGLE_AUTH_PROJECT_ID: "chatapp-test-project", GOOGLE_AUTH_CREDENTIALS_FILE: credentialsFile,
+      FCM_PROJECT_ID: "chatapp-test-project", FCM_SERVICE_ACCOUNT_FILE: credentialsFile,
+    }), /Invalid Google authentication configuration/);
+  }
+  assert.throws(() => settings({ ...valid, GOOGLE_AUTH_MODE: "on" }), /Invalid GOOGLE_AUTH_MODE/);
+});
+
 test("bounds and numeric syntax are checked at startup", () => {
   for (const port of ["", "0", "65536", "3.4", "8e1", " 80", "-1"]) {
     assert.throws(() => settings({ ...valid, API_PORT: port }), /API_PORT/);

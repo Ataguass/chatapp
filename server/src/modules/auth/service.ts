@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import type { DevicePlatform, PublicUser, AuthSessionResponse } from "@messaging/contracts";
 import { hashPassword, needsPasswordUpgrade, verifyPassword } from "./passwords.ts";
-import { lockActiveAccount } from "./account-lock.ts";
+import { lockActiveAccount, markAccountChanged } from "./account-lock.ts";
 
 const ACCESS_LIFETIME_MS = 15 * 60 * 1000;
 const REFRESH_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
@@ -31,11 +31,11 @@ export type AuthContext = {
   user: PublicUser;
 };
 
-function token() {
+export function createToken() {
   return randomBytes(32).toString("base64url");
 }
 
-function digest(value: string) {
+export function tokenDigest(value: string) {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
@@ -57,10 +57,16 @@ function publicUser(user: {
   };
 }
 
-function cleanUsername(value: string) {
+export function cleanUsername(value: string) {
   const username = value.trim().toLowerCase();
   if (!usernamePattern.test(username)) throw new HttpError(400, "invalid_username");
   return username;
+}
+
+export function cleanDisplayName(value: string) {
+  const displayName = value.trim();
+  if (!displayName || displayName.length > 100) throw new HttpError(400, "invalid_display_name");
+  return displayName;
 }
 
 export function validatePassword(value: string) {
@@ -69,7 +75,19 @@ export function validatePassword(value: string) {
   }
 }
 
-function validateDevice(device: DeviceDetails) {
+export async function confirmCurrentPassword(db: PrismaClient, context: AuthContext, password: string) {
+  validatePassword(password);
+  const user = await db.user.findUnique({
+    where: { id: context.user.id, deletedAt: null }, select: { passwordHash: true },
+  });
+  const passwordHash = user?.passwordHash;
+  if (!await verifyPassword(password, passwordHash ?? "") || !passwordHash) {
+    throw new HttpError(401, "invalid_current_password");
+  }
+  return passwordHash;
+}
+
+export function validateDevice(device: DeviceDetails) {
   if (!platforms.has(device.platform) || !device.deviceName.trim() ||
       device.deviceName.trim().length > 120) {
     throw new HttpError(400, "invalid_device");
@@ -87,17 +105,18 @@ function sessionResponse(user: Parameters<typeof publicUser>[0], accessToken: st
   };
 }
 
-async function createSession(db: Prisma.TransactionClient, user: {
+export async function createSession(db: Prisma.TransactionClient, user: {
   id: string;
   username: string;
   displayName: string;
   avatarUrl: string | null;
   bio: string | null;
   createdAt: Date;
-}, deviceDetails: DeviceDetails): Promise<AuthSessionResponse> {
+}, deviceDetails: DeviceDetails, account: "new" | "existing"): Promise<AuthSessionResponse> {
+  if (account === "existing") await markAccountChanged(db, user.id);
   const now = new Date();
-  const accessToken = token();
-  const refreshToken = token();
+  const accessToken = createToken();
+  const refreshToken = createToken();
   const accessExpiresAt = new Date(now.getTime() + ACCESS_LIFETIME_MS);
   const refreshExpiresAt = new Date(now.getTime() + REFRESH_LIFETIME_MS);
   const device = await db.userDevice.create({
@@ -107,9 +126,9 @@ async function createSession(db: Prisma.TransactionClient, user: {
     data: {
       userId: user.id,
       deviceId: device.id,
-      accessTokenHash: digest(accessToken),
+      accessTokenHash: tokenDigest(accessToken),
       accessExpiresAt,
-      refreshTokenHash: digest(refreshToken),
+      refreshTokenHash: tokenDigest(refreshToken),
       expiresAt: refreshExpiresAt,
     },
   });
@@ -122,15 +141,14 @@ export function createAuthService(db: PrismaClient) {
       const username = cleanUsername(input.username);
       validatePassword(input.password);
       validateDevice(input);
-      const displayName = input.displayName.trim();
-      if (!displayName || displayName.length > 100) throw new HttpError(400, "invalid_display_name");
+      const displayName = cleanDisplayName(input.displayName);
       const passwordHash = await hashPassword(input.password);
       try {
         return await db.$transaction(async tx => {
           const user = await tx.user.create({
             data: { username, displayName, passwordHash },
           });
-          return createSession(tx, user, input);
+          return createSession(tx, user, input, "new");
         });
       } catch (error) {
         if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
@@ -145,11 +163,7 @@ export function createAuthService(db: PrismaClient) {
       validatePassword(input.password);
       validateDevice(input);
       const user = await db.user.findUnique({ where: { username, deletedAt: null } });
-      if (!user) {
-        await hashPassword(input.password);
-        throw new HttpError(401, "invalid_credentials");
-      }
-      if (!(await verifyPassword(input.password, user.passwordHash))) {
+      if (!await verifyPassword(input.password, user?.passwordHash ?? "") || !user?.passwordHash) {
         throw new HttpError(401, "invalid_credentials");
       }
       const upgradedHash = needsPasswordUpgrade(user.passwordHash) ? await hashPassword(input.password) : null;
@@ -160,7 +174,7 @@ export function createAuthService(db: PrismaClient) {
           await tx.user.updateMany({ where: { id: user.id, passwordHash: user.passwordHash },
             data: { passwordHash: upgradedHash } });
         }
-        return createSession(tx, user, input);
+        return createSession(tx, user, input, "existing");
       });
     },
 
@@ -168,7 +182,7 @@ export function createAuthService(db: PrismaClient) {
       if (typeof refreshToken !== "string" || refreshToken.length < 32 || refreshToken.length > 128) {
         throw new HttpError(401, "invalid_refresh_token");
       }
-      const hash = digest(refreshToken);
+      const hash = tokenDigest(refreshToken);
       const now = new Date();
       const session = await db.userSession.findUnique({
         where: { refreshTokenHash: hash },
@@ -177,8 +191,8 @@ export function createAuthService(db: PrismaClient) {
       if (!session || session.revokedAt || session.expiresAt <= now || session.device.user.deletedAt) {
         throw new HttpError(401, "invalid_refresh_token");
       }
-      const accessToken = token();
-      const nextRefreshToken = token();
+      const accessToken = createToken();
+      const nextRefreshToken = createToken();
       const accessExpiresAt = new Date(now.getTime() + ACCESS_LIFETIME_MS);
       const refreshExpiresAt = new Date(now.getTime() + REFRESH_LIFETIME_MS);
       await db.$transaction(async tx => {
@@ -186,9 +200,9 @@ export function createAuthService(db: PrismaClient) {
         const rotated = await tx.userSession.updateMany({
           where: { id: session.id, refreshTokenHash: hash, revokedAt: null, expiresAt: { gt: now } },
           data: {
-            accessTokenHash: digest(accessToken),
+            accessTokenHash: tokenDigest(accessToken),
             accessExpiresAt,
-            refreshTokenHash: digest(nextRefreshToken),
+            refreshTokenHash: tokenDigest(nextRefreshToken),
             expiresAt: refreshExpiresAt,
           },
         });
@@ -204,7 +218,7 @@ export function createAuthService(db: PrismaClient) {
 
     async authenticate(accessToken: string): Promise<AuthContext> {
       const session = await db.userSession.findUnique({
-        where: { accessTokenHash: digest(accessToken) },
+        where: { accessTokenHash: tokenDigest(accessToken) },
         include: { device: { include: { user: true } } },
       });
       const now = new Date();

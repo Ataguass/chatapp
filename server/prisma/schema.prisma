@@ -89,11 +89,19 @@ enum ReportStatus {
   @@map("report_status")
 }
 
+enum GoogleAuthGrantPurpose {
+  signup
+  password_reset
+  recovery_codes
+  delete_account
+  @@map("google_auth_grant_purpose")
+}
+
 model User {
   id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   username     String   @unique @db.VarChar(32)
   displayName  String   @map("display_name") @db.VarChar(100)
-  passwordHash String   @map("password_hash")
+  passwordHash String?  @map("password_hash")
   avatarUrl    String?  @map("avatar_url")
   bio          String?  @db.VarChar(500)
   createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -119,7 +127,45 @@ model User {
   filedReports ModerationReport[] @relation("ReportReporter")
   reviewedReports ModerationReport[] @relation("ReportReviewer")
   mediaPolicyEdits MediaPolicy[]
+  googleIdentity GoogleIdentity?
+  googleAuthGrants GoogleAuthGrant[]
   @@map("users")
+}
+
+model GoogleIdentity {
+  userId    String   @id @map("user_id") @db.Uuid
+  projectId String   @map("project_id")
+  subject   String
+  linkedAt  DateTime @default(now()) @map("linked_at") @db.Timestamptz(3)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@unique([projectId, subject])
+  @@map("google_identities")
+}
+
+model GoogleAuthEvent {
+  eventHash String   @id @map("event_hash") @db.Char(64)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+  @@index([expiresAt])
+  @@map("google_auth_events")
+}
+
+model GoogleAuthGrant {
+  grantHash  String                 @id @map("grant_hash") @db.Char(64)
+  purpose    GoogleAuthGrantPurpose
+  projectId  String                 @map("project_id")
+  subject    String
+  userId     String?                @map("user_id") @db.Uuid
+  sessionId  String?                @map("session_id") @db.Uuid
+  platform   String?                @db.VarChar(16)
+  deviceName String?                @map("device_name") @db.VarChar(120)
+  expiresAt  DateTime               @map("expires_at") @db.Timestamptz(3)
+  user       User?                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session    UserSession?           @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  @@index([expiresAt])
+  @@index([projectId, subject])
+  @@index([userId])
+  @@index([sessionId])
+  @@map("google_auth_grants")
 }
 
 model Story {
@@ -212,6 +258,7 @@ model UserSession {
   expiresAt        DateTime   @map("expires_at") @db.Timestamptz(3)
   revokedAt        DateTime?  @map("revoked_at") @db.Timestamptz(3)
   device           UserDevice @relation(fields: [deviceId, userId], references: [id, userId], onDelete: Cascade)
+  googleAuthGrants GoogleAuthGrant[]
   @@index([userId, expiresAt])
   @@index([deviceId, userId])
   @@map("user_sessions")

@@ -1,9 +1,13 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { resolve } from "node:path";
+import type { GoogleAuthMode } from "../modules/auth/google-service.ts";
 
 type Environment = Readonly<Record<string, string | undefined>>;
 type SecretName = "DATABASE_URL" | "REDIS_URL" | "MIGRATION_DATABASE_URL";
+type GoogleAuthSettings =
+  | { mode: "disabled" }
+  | { mode: Exclude<GoogleAuthMode, "disabled">; projectId: string; credentialsFile: string };
 
 export function readConnection(env: Environment, name: SecretName): string {
   const path = env[name + "_FILE"];
@@ -40,6 +44,20 @@ function integer(env: Environment, key: string, fallback: number, min: number, m
     throw new Error(`Invalid ${key}`);
   }
   return value;
+}
+
+function googleAuthSettings(env: Environment, fcmServiceAccountFile?: string): GoogleAuthSettings {
+  const mode = env.GOOGLE_AUTH_MODE ?? "disabled";
+  if (mode === "disabled") return { mode };
+  if (mode !== "existing" && mode !== "enabled") throw new Error("Invalid GOOGLE_AUTH_MODE");
+  const projectId = env.GOOGLE_AUTH_PROJECT_ID?.trim();
+  const credentialsPath = env.GOOGLE_AUTH_CREDENTIALS_FILE?.trim();
+  if (!projectId || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(projectId) || !credentialsPath) {
+    throw new Error("Invalid Google authentication configuration");
+  }
+  const credentialsFile = resolve(credentialsPath);
+  if (credentialsFile === fcmServiceAccountFile) throw new Error("Invalid Google authentication configuration");
+  return { mode, projectId, credentialsFile };
 }
 
 export function settings(env: Environment) {
@@ -80,6 +98,7 @@ export function settings(env: Environment) {
     },
     fcmProjectId,
     fcmServiceAccountFile,
+    googleAuth: googleAuthSettings(env, fcmServiceAccountFile),
     databaseUrl: readConnection(env, "DATABASE_URL"),
     redisUrl: readConnection(env, "REDIS_URL"),
     socketAllowedOrigins,

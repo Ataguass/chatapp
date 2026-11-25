@@ -3,8 +3,9 @@ import type { Request, Response, NextFunction } from "express";
 import type { AuthSessionResponse, DevicePlatform } from "@messaging/contracts";
 import { HttpError } from "./service.ts";
 import type { AuthContext, Credentials, DeviceDetails, Registration } from "./service.ts";
-import type { AuthThrottle } from "./throttle.ts";
-import type { AccountLifecycle } from "./account-lifecycle.ts";
+import { authSource, enforceAuthThrottle, type AuthThrottle } from "./throttle.ts";
+import type { AccountConfirmation, AccountLifecycle } from "./account-lifecycle.ts";
+import type { GoogleAuthService } from "./google-service.ts";
 
 export type AuthService = {
   register(input: Registration): Promise<AuthSessionResponse>;
@@ -15,20 +16,20 @@ export type AuthService = {
   logoutAll(userId: string): Promise<void>;
 };
 
-function bodyObject(value: unknown): Record<string, unknown> {
+export function bodyObject(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new HttpError(400, "invalid_request");
   }
   return value as Record<string, unknown>;
 }
 
-function stringField(body: Record<string, unknown>, name: string) {
+export function stringField(body: Record<string, unknown>, name: string) {
   const value = body[name];
   if (typeof value !== "string") throw new HttpError(400, "invalid_request");
   return value;
 }
 
-function deviceFields(body: Record<string, unknown>): DeviceDetails {
+export function deviceFields(body: Record<string, unknown>): DeviceDetails {
   const platform = body.platform ?? "web";
   if (platform !== "android" && platform !== "ios" && platform !== "web" && platform !== "desktop") {
     throw new HttpError(400, "invalid_device");
@@ -70,20 +71,26 @@ export function requireAuth(auth: AuthService) {
 export type AuthControls = {
   throttle: AuthThrottle;
   account: AccountLifecycle;
+  google?: Pick<GoogleAuthService, "consumeActionProof">;
   revokeSession: (sessionId: string) => void;
   revokeUserSessions: (userId: string) => void;
   accountRemoved: (conversationIds: string[]) => void;
 };
 
-export function createAuthRouter(auth: AuthService, controls?: AuthControls) {
-  const router = Router();
+function accountConfirmation(body: Record<string, unknown>, google: AuthControls["google"]): AccountConfirmation {
+  if (body.googleProof === undefined) return stringField(body, "password");
+  if (body.password !== undefined) throw new HttpError(400, "invalid_request");
+  const googleProof = stringField(body, "googleProof");
+  if (!google) throw new HttpError(401, "invalid_google_grant");
+  return { googleProof, consumeGoogleProof: google.consumeActionProof };
+}
 
-  async function enforceThrottle(action: Parameters<AuthThrottle>[0], req: Request, res: Response, username: string) {
-    const retry = await controls?.throttle(action, req.ip ?? req.socket.remoteAddress ?? "unknown", username);
-    if (retry) {
-      res.set("Retry-After", String(retry));
-      throw new HttpError(429, "auth_rate_limited");
-    }
+export function createAuthRouter(auth: AuthService, controls?: AuthControls, google?: Router) {
+  const router = Router();
+  if (google) router.use("/google", google);
+
+  function enforceThrottle(action: Parameters<AuthThrottle>[0], req: Request, res: Response, username: string) {
+    return enforceAuthThrottle(controls?.throttle, action, res, authSource(req), username);
   }
 
   router.post("/register", async (req, res) => {
@@ -140,8 +147,8 @@ export function createAuthRouter(auth: AuthService, controls?: AuthControls) {
     router.post("/recovery-codes", requireAuth(auth), async (req, res) => {
       const context = (res.locals as { auth: AuthContext }).auth;
       await enforceThrottle("account_change", req, res, context.user.username);
-      const password = stringField(bodyObject(req.body), "password");
-      res.json({ codes: await controls.account.replaceRecoveryCodes(context, password) });
+      const confirmation = accountConfirmation(bodyObject(req.body), controls.google);
+      res.json({ codes: await controls.account.replaceRecoveryCodes(context, confirmation) });
     });
 
     router.post("/password-reset", async (req, res) => {
@@ -157,7 +164,9 @@ export function createAuthRouter(auth: AuthService, controls?: AuthControls) {
       const context = (res.locals as { auth: AuthContext }).auth;
       const body = bodyObject(req.body);
       await enforceThrottle("account_change", req, res, context.user.username);
-      const affected = await controls.account.deleteAccount(context, stringField(body, "username"), stringField(body, "password"));
+      const username = stringField(body, "username");
+      const confirmation = accountConfirmation(body, controls.google);
+      const affected = await controls.account.deleteAccount(context, username, confirmation);
       controls.revokeUserSessions(context.user.id);
       controls.accountRemoved(affected);
       res.status(204).end();

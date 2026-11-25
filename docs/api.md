@@ -11,10 +11,10 @@ Base path: `/v1`. Authentication uses opaque bearer access tokens. Send JSON req
 | POST | `/auth/refresh` | Rotate access and refresh tokens |
 | POST | `/auth/logout` | Revoke the current device session |
 | POST | `/auth/logout-all` | Revoke all of the current user's sessions |
-| POST | `/auth/recovery-codes` | Verify the current password and replace recovery codes |
+| POST | `/auth/recovery-codes` | Confirm the account and replace recovery codes |
 | POST | `/auth/password` | Change the password and require sign-in on every device |
 | POST | `/auth/password-reset` | Reset a password by username and recovery code |
-| DELETE | `/auth/account` | Confirm the username and password and permanently delete the account |
+| DELETE | `/auth/account` | Confirm the username and account credentials and permanently delete the account |
 | GET | `/auth/me` | Return the authenticated user's public profile |
 
 Registration request:
@@ -61,6 +61,31 @@ Recovery code replacement requires the current bearer token and `{ "password": "
 Password changes accept `{ "currentPassword": "…", "newPassword": "…" }` and return `204`. The change revokes every access and refresh session, push registration and recovery code. Browser clients use `POST /api/session` with `action: "change_password"` and the same password fields. On success the web server clears the session cookies.
 
 Account deletion accepts `{ "username": "…", "password": "…" }` with the current bearer token and returns `204`. It revokes every session and removes personal profile fields, memberships, messages, recovery codes, and uploads. A database queue retries deleting unlinked upload files. Shared chat history retains other users’ messages and an anonymous reference where needed for direct conversation integrity. Direct chats become read-only, and owned groups promote an active admin or the oldest remaining member. Backup retention is managed separately from deletion in the live database.
+
+### Google authentication
+
+Send the Firebase ID token from a fresh Google sign-in in `idToken`. Each Firebase authentication event can authorize one successful exchange. A refreshed ID token from the same sign-in represents the same event. Treat the Firebase token as transient. Use the returned Chatapp bearer and refresh tokens for subsequent API and Socket.IO access.
+
+| Method and endpoint | Authentication and JSON fields | Success |
+| --- | --- | --- |
+| POST `/auth/google/continue` | `idToken`, optional `platform` and `deviceName` | `200` with the standard Chatapp session response for a linked account. `202` with `{ "signupGrant": "…", "expiresAt": "…" }` for an unlinked identity when enrollment is open. |
+| POST `/auth/google/signup` | `signupGrant`, `username`, optional `displayName` | `201` with the standard Chatapp session response. The account starts without a local password and the grant supplies the device details. |
+| GET `/auth/google/link` | Bearer token | `200` with `{ "linked": true, "hasPassword": true }`. Each boolean reflects the account's current state. |
+| POST `/auth/google/link` | Bearer token, `currentPassword`, `idToken` | `204`. Requires a local password and a Google identity available for linking. |
+| DELETE `/auth/google/link` | Bearer token, `currentPassword` | `204`. Unlinking revokes all Chatapp sessions and pending Google grants for the account. An already absent link still requires the session and password. |
+| POST `/auth/google/recovery` | `idToken` | `200` with `{ "resetGrant": "…", "expiresAt": "…" }` for the linked account. |
+| POST `/auth/google/password-reset` | `resetGrant`, `newPassword` | `204`. Sets or replaces the local password, revokes sessions and their active sockets and push registrations, and invalidates recovery codes and outstanding account grants. Sign in again after success. |
+| POST `/auth/google/confirm` | Bearer token, `idToken`, `action` of `recovery_codes` or `delete_account` | `200` with `{ "googleProof": "…", "expiresAt": "…" }` for the specified action and current Chatapp session. |
+
+All grants are opaque and single-use. The ISO 8601 value `expiresAt` gives the exclusive deadline, five minutes after Google authentication. An existing username returns `409 username_taken` and the unexpired signup grant can be retried with a different username. Username, display name, device fields and new password follow the normal validation and defaults.
+
+With a current bearer token, send `{ "googleProof": "…" }` to `POST /auth/recovery-codes` for `200` with `{ "codes": [...] }`. Send `{ "username": "…", "googleProof": "…" }` to `DELETE /auth/account` for `204`. The proof must match the corresponding action and session. Password confirmation remains available on both endpoints. Sending both credentials returns `400 invalid_request`. Deletion removes the account's Google link and pending grants.
+
+Google errors use the normal `{ "error": "code" }` body. `401 invalid_google_proof` covers invalid, stale, revoked or replayed Firebase proofs and proofs that cannot authorize the requested linked operation. `401 invalid_google_grant` covers malformed, expired, consumed or inapplicable grants. Authenticated routes use `401 unauthorized` for an invalid session and password confirmation uses `401 invalid_current_password`. A link conflict returns `409 google_link_conflict` without account details. `409 account_changed_retry` indicates a concurrent change and allows a retry.
+
+In `existing` mode, linked sign-in, link status, recovery, scoped confirmations and unlinking are available. Unlinked continue, signup and new links return `403 google_enrollment_unavailable`. In `disabled` mode the Google routes return `404 not_found` and the existing account-action routes reject Google proofs with `401 invalid_google_grant`.
+
+Google POST and DELETE routes share a 30-attempt source limit over 15 minutes. Link, confirmation, unlink, recovery and password reset also use the existing 10-attempt account-change budget over 15 minutes once the session, linked identity or reset grant identifies the account. A throttled request returns `429 auth_rate_limited` with `Retry-After` in seconds. A temporary Firebase or Redis failure can return `503 auth_temporarily_unavailable`. A Firebase outage leaves Chatapp sessions, password sign-in and recovery codes available.
 
 ## Profiles and discovery
 

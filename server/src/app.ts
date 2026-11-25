@@ -18,6 +18,8 @@ import type {
 import type { Logger } from "./infrastructure/log.ts";
 import type { AuthControls, AuthService } from "./modules/auth/router.ts";
 import { createAuthRouter, requireAuth } from "./modules/auth/router.ts";
+import { createGoogleRouter } from "./modules/auth/google-router.ts";
+import type { GoogleAuthService } from "./modules/auth/google-service.ts";
 import { HttpError } from "./modules/auth/service.ts";
 import { createConversationsRouter } from "./modules/conversations/router.ts";
 import type { ConversationService } from "./modules/conversations/service.ts";
@@ -42,6 +44,7 @@ import type { NotificationService } from "./modules/notifications/service.ts";
 type ApiServices = {
   auth: AuthService;
   authControls?: AuthControls;
+  googleAuth?: GoogleAuthService;
   users: UserService;
   devices?: DeviceService;
   presence?: PresenceService;
@@ -99,7 +102,11 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
     res.status(ok ? 200 : 503).json({ status: ok ? "ready" : "unavailable" } satisfies HealthResponse);
   });
   if (api) {
-    app.use("/v1/auth", createAuthRouter(api.auth, api.authControls));
+    const authControls = api.googleAuth && api.authControls
+      ? { ...api.authControls, google: api.googleAuth }
+      : api.authControls;
+    const googleRouter = api.googleAuth && createGoogleRouter(api.auth, api.googleAuth, authControls);
+    app.use("/v1/auth", createAuthRouter(api.auth, authControls, googleRouter));
     app.use("/v1/push", createNotificationsRouter(api.auth, api.notifications));
     app.use("/v1/users", createUsersRouter(api.auth, api.users, api.devices, api.publishDeviceRevoked, api.publishBlock));
     if (api.stories) app.use("/v1/stories", createStoriesRouter(api.auth, api.stories));

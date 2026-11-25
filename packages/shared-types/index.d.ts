@@ -28,6 +28,10 @@ export type AuthSessionResponse = {
   user: PublicUser;
 };
 
+export type GoogleSignupGrantResponse = { signupGrant: string; expiresAt: string };
+
+export type GoogleLinkStatusResponse = { linked: boolean; hasPassword: boolean };
+
 export type ConversationSummary = {
   id: string;
   type: "direct" | "group";

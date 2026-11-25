@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Request, Response } from "express";
 import type { Redis } from "ioredis";
 import { HttpError } from "./service.ts";
 
@@ -25,9 +26,26 @@ const limits = {
   login: { source: [120, 300], account: [12, 900] },
   recover: { source: [40, 900], account: [8, 900] },
   account_change: { source: [60, 900], account: [10, 900] },
+  google_exchange: { source: [30, 900] },
 } satisfies Record<string, { source: number[]; account?: number[] }>;
 
-export type AuthThrottle = (action: keyof typeof limits, source: string, username: string) => Promise<number>;
+type AuthAction = keyof typeof limits;
+export type AuthThrottle = (action: AuthAction, source: string | undefined, username?: string) => Promise<number>;
+
+export function authSource(req: Pick<Request, "ip" | "socket">) {
+  return req.ip ?? req.socket.remoteAddress ?? "unknown";
+}
+
+export async function enforceAuthThrottle(
+  throttle: AuthThrottle | undefined, action: AuthAction, res: Pick<Response, "set">,
+  source: string | undefined, username?: string,
+) {
+  const retry = await throttle?.(action, source, username);
+  if (retry) {
+    res.set("Retry-After", String(retry));
+    throw new HttpError(429, "auth_rate_limited");
+  }
+}
 
 function key(scope: string, value: string) {
   const digest = createHash("sha256").update(value).digest("hex");
@@ -35,15 +53,20 @@ function key(scope: string, value: string) {
 }
 
 export function createAuthThrottle(redis: Pick<Redis, "eval">): AuthThrottle {
-  return async (action, source, rawUsername) => {
-    const keys = [key(action + ":source", source)];
-    const { source: sourceLimit, account: accountLimit } = action === "register" ? { ...limits.register, account: null } : limits[action];
-    const rules = [...sourceLimit];
-    const username = rawUsername.trim().toLowerCase();
-    if (accountLimit && /^[a-z0-9_]{3,32}$/.test(username)) {
-      keys.push(key(action + ":account", username));
-      rules.push(...accountLimit);
+  return async (action, source, rawUsername = "") => {
+    const policy: { source: number[]; account?: number[] } = limits[action];
+    const keys: string[] = [];
+    const rules: number[] = [];
+    if (source !== undefined) {
+      keys.push(key(action + ":source", source));
+      rules.push(...policy.source);
     }
+    const username = rawUsername.trim().toLowerCase();
+    if (policy.account && /^[a-z0-9_]{3,32}$/.test(username)) {
+      keys.push(key(action + ":account", username));
+      rules.push(...policy.account);
+    }
+    if (!keys.length) return 0;
     try {
       const retry = await redis.eval(consume, keys.length, ...keys, ...rules);
       if (typeof retry !== "number") throw new Error("Invalid rate limiter result");
