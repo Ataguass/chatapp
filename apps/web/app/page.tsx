@@ -392,10 +392,11 @@ export default function Home() {
       return response.json() as Promise<{ accessToken: string; accessExpiresAt: number }>;
     }).then(({ accessToken, accessExpiresAt }) => {
       if (!active) return;
-      const socketUrl = process.env.NEXT_PUBLIC_SOCKET_URL ??
-        (process.env.NODE_ENV === "production" ? window.location.origin : "http://127.0.0.1:4080");
-      const currentSocket = io(socketUrl, {
+      const separateSocketUrl = process.env.NEXT_PUBLIC_SOCKET_URL;
+      const currentSocket = io(separateSocketUrl || window.location.origin, {
         auth: { token: accessToken },
+        // Next's development proxy matches the path before the API's trailing slash.
+        addTrailingSlash: process.env.NODE_ENV !== "development" || Boolean(separateSocketUrl),
         autoConnect: false,
         reconnection: true,
         reconnectionDelayMax: 5000,

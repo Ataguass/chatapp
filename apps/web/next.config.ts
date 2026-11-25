@@ -5,6 +5,12 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   output: "standalone",
   outputFileTracingRoot: resolve(process.cwd(), "../.."),
+  async rewrites() {
+    // The beta reverse proxy handles Socket.IO in production.
+    if (process.env.NODE_ENV !== "development") return [];
+    const apiUrl = (process.env.MESSAGING_API_URL ?? "http://127.0.0.1:4080").replace(/\/$/, "");
+    return [{ source: "/socket.io", destination: apiUrl + "/socket.io/" }];
+  },
   async headers() {
     return [{
       source: "/:path*",
