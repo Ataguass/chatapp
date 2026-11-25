@@ -35,7 +35,8 @@ export function deviceFields(body: Record<string, unknown>): DeviceDetails {
     throw new HttpError(400, "invalid_device");
   }
   const deviceName = body.deviceName === undefined ? "Web browser" : stringField(body, "deviceName");
-  return { platform: platform as DevicePlatform, deviceName };
+  const installationId = body.installationId === undefined ? undefined : stringField(body, "installationId");
+  return { platform: platform as DevicePlatform, deviceName, installationId };
 }
 
 function credentials(value: unknown): Credentials {
@@ -60,7 +61,9 @@ function bearer(req: AuthorizationRequest) {
 export function requireAuth(auth: AuthService) {
   return async (req: AuthorizationRequest, res: Response, next: NextFunction) => {
     try {
-      res.locals.auth = await auth.authenticate(bearer(req));
+      const context = await auth.authenticate(bearer(req));
+      await res.locals.enforceUserBudget?.(context.user.id);
+      res.locals.auth = context;
       next();
     } catch (error) {
       next(error);
@@ -113,6 +116,7 @@ export function createAuthRouter(auth: AuthService, controls?: AuthControls, goo
 
   router.post("/refresh", async (req, res) => {
     const body = bodyObject(req.body);
+    await enforceThrottle("refresh", req, res, "");
     res.json(await auth.refresh(stringField(body, "refreshToken")));
   });
 

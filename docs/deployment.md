@@ -1,5 +1,46 @@
 # Deploying Chatapp
 
+## Phase 2 native ingress and operations
+
+Use a dedicated DNS name for the native API. Set `CHATAPP_NATIVE_HOST` in Caddy and include [the native site block](../infrastructure/caddy/chatapp-native.caddy). Keep the existing beta site configuration. The native site proxies `/v1/*` and `/socket.io/`, preserves bearer headers, and uses Caddy-managed HTTPS. Keep the API port on host loopback and PostgreSQL and Redis on the Compose network. Validate the combined Caddy configuration before any approved reload. [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+
+Set `API_TRUSTED_PROXY_IPS` to the exact immediate proxy addresses seen by the API. Verify the proxy overwrites untrusted forwarded headers. Redis uses `noeviction` for security budgets. Counter failures produce retryable responses. Keep `FCM_DELIVERY_ENABLED=false`.
+
+The operational listener binds to `127.0.0.1:4081` **inside** the API container. Keep it unpublished and outside Caddy. The endpoint exposes bounded latency and status counters, socket activity, dependency availability, database connections, pending push jobs, disk pressure, and backup age. A gauge of `-1` means the sample was unavailable. Reconnects count devices reappearing within five minutes on the current process.
+
+```bash
+docker compose -p chatapp-beta exec -T api node -e 'fetch("http://127.0.0.1:4081/metrics").then(r=>r.text()).then(console.log)'
+```
+
+Set `CHATAPP_BACKUP_SUCCESS_FILE` for the backup job to a writable marker in a dedicated monitoring directory. To measure its age, mount that directory read-only into the API and set `BACKUP_SUCCESS_FILE` to the marker's container path. The API runs as UID 1000, so ensure it can read the marker.
+
+### Encrypted backup and recovery
+
+Use the same stopped-writer backup procedure with `age` installed on the operator host. Set `CHATAPP_BACKUP_OFFHOST_DIR` to a mounted off-host destination and `CHATAPP_BACKUP_AGE_RECIPIENT` to its public age recipient. Set `CHATAPP_BACKUP_RETENTION_DAYS` for encrypted archives, with a default of 30 days. Retention applies to completed archives for that project in that destination. Keep the private identity away from the backup job. Local plaintext staging uses a separate retention policy. The freshness marker advances only after the requested copy succeeds. [age installation](https://github.com/FiloSottile/age)
+
+Set `CHATAPP_RESTORE_AGE_IDENTITY` to the private identity file and pass the `.tar.age` path to the restore script in a fresh `chatapp-restore-*` project. It verifies archive checksums and checks every referenced media file's size and SHA-256 before clearing the restore marker. A partial restore stays unready. Before switching traffic, verify a pre-backup session, password sign-in, message positions, and representative downloads. Keep a failed target for investigation and use a fresh project for the next restore attempt.
+
+### Read-only Oracle inventory and future canary
+
+Run the following only within an approved Oracle rollout. Record a baseline for n8n and Hermes, plus disk, memory and network headroom:
+
+```bash
+uname -m
+free -h
+df -h / /var/lib/docker
+docker compose ls
+docker stats --no-stream
+ss -lntup
+systemctl list-units --type=service 'hermes*' --no-pager
+bash infrastructure/scripts/oracle-inventory.sh
+```
+
+Pin the ARM64 image and rehearse a restore in disposable infrastructure first. During the approved window, stop the old Chatapp API, run the additive migrations, and start one candidate API with access limited to the test cohort. Check bearer auth, socket upgrades, sync, metrics, and disk headroom. Compare n8n and Hermes against the baseline. For code rollback, stop the candidate and restart the compatible Phase 1 release with its saved configuration against the existing volumes. The new fields and indexes can remain. For data recovery, restore and verify in a fresh project before switching traffic.
+
+```bash
+docker buildx build --platform linux/arm64 --load -f server/Dockerfile -t chatapp-api:phase2-arm64 .
+```
+
 ## Private web beta
 
 Use a dedicated release directory and the Compose project `chatapp-beta`. The web container listens on host loopback at `127.0.0.1:4300`, the API at `127.0.0.1:4080`, and the database and Redis stay on the Compose network. The public Caddy site serves the web app and forwards `/socket.io/` to the API on the same origin. Its browser password protects both paths, in addition to individual Chatapp accounts.

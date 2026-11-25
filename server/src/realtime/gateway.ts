@@ -5,12 +5,15 @@ import type { AuthService } from "../modules/auth/router.ts";
 import { HttpError, type AuthContext, type createAuthService } from "../modules/auth/service.ts";
 import type { MessageService } from "../modules/messages/service.ts";
 import type { Logger } from "../infrastructure/log.ts";
+import { socketAction, socketSource, type AbuseLimiter } from "../infrastructure/abuse-limits.ts";
+import { isDependencyFailure } from "../infrastructure/dependency-failure.ts";
 import type { PresenceService } from "../modules/users/presence.ts";
 import type { CallHistory } from "../modules/calls/history.ts";
 import { createCallSignaling } from "./calls.ts";
 
 type SocketServices = { auth: AuthService & Pick<ReturnType<typeof createAuthService>, "checkSession">;
-  messages: MessageService; presence?: PresenceService; callHistory?: CallHistory };
+  messages: MessageService; presence?: PresenceService; callHistory?: CallHistory;
+  abuse?: AbuseLimiter; trustedProxyIps?: readonly string[] };
 type Ack<T = unknown> = (result: { ok: true; data: T } | { ok: false; error: string }) => void;
 type ClientSocket = Socket & {
   data: { userId?: string; sessionId?: string; deviceId?: string; context?: AuthContext;
@@ -24,7 +27,7 @@ function allowedOrigin(origin: string | undefined, allowed: readonly string[]) {
 }
 
 function errorCode(error: unknown) {
-  return error instanceof HttpError ? error.code : "internal_error";
+  return error instanceof HttpError ? error.code : isDependencyFailure(error) ? "temporarily_unavailable" : "internal_error";
 }
 
 function leaveConversationOnDenied(socket: ClientSocket, conversationId: string, code: string) {
@@ -49,12 +52,30 @@ export function createRealtimeGateway(
   allowedOrigins: readonly string[],
   log: Logger,
 ) {
+  const engineConnections = new Map<string, number>();
+  const recentDisconnects = new Map<string, number>();
   const io = new Server(httpServer, {
     maxHttpBufferSize: 24 * 1024,
     cors: allowedOrigins.length ? { origin: [...allowedOrigins], methods: ["GET", "POST"] } : undefined,
     allowRequest: (request: IncomingMessage, callback) => {
-      callback(null, allowedOrigin(request.headers.origin, allowedOrigins));
+      if (!allowedOrigin(request.headers.origin, allowedOrigins)) return callback(null, false);
+      if (!services.abuse) return callback(null, true);
+      const source = socketSource(request, services.trustedProxyIps ?? []);
+      void services.abuse("source", source, "socket_open").then(retry => {
+        const allowed = !retry && (engineConnections.get(source) ?? 0) < 80;
+        if (!allowed) log("socket.rate_limited");
+        callback(allowed ? null : "rate_limited", allowed);
+      }, () => callback("temporarily_unavailable", false));
     },
+  });
+  if (services.abuse) io.engine.on("connection", connection => {
+    const source = socketSource(connection.request, services.trustedProxyIps ?? []);
+    engineConnections.set(source, (engineConnections.get(source) ?? 0) + 1);
+    connection.once("close", () => {
+      const count = (engineConnections.get(source) ?? 1) - 1;
+      if (count) engineConnections.set(source, count);
+      else engineConnections.delete(source);
+    });
   });
 
   function roomSockets(room: string) {
@@ -156,13 +177,17 @@ export function createRealtimeGateway(
     }
     try {
       const context = await services.auth.authenticate(supplied);
+      if (services.abuse && (io.sockets.adapter.rooms.get(`user:${context.user.id}`)?.size ?? 0) >= 12) {
+        log("socket.rate_limited");
+        return next(new Error("rate_limited"));
+      }
       socket.data.userId = context.user.id;
       socket.data.sessionId = context.sessionId;
       socket.data.deviceId = context.deviceId;
       socket.data.context = context;
       next();
-    } catch {
-      next(new Error("unauthorized"));
+    } catch (error) {
+      next(new Error(isDependencyFailure(error) ? "temporarily_unavailable" : "unauthorized"));
     }
   });
 
@@ -177,6 +202,9 @@ export function createRealtimeGateway(
     }
     socket.data.joinedConversations = new Set();
     socket.data.joins = new Map();
+    const previousDisconnect = recentDisconnects.get(deviceId);
+    if (previousDisconnect && Date.now() - previousDisconnect < 300_000) log("socket.reconnected");
+    recentDisconnects.delete(deviceId);
     void socket.join([`user:${userId}`, `session:${sessionId}`, `device:${userId}:${deviceId}`]);
     const publishPresence = async (online: boolean) => {
       const presence = services.presence;
@@ -209,12 +237,25 @@ export function createRealtimeGateway(
     recheckSession();
     const sessionCheck = setInterval(recheckSession, 60_000);
     sessionCheck.unref();
+    let pendingBudgets = 0;
     socket.use((packet, next) => {
-      if (packet[0] === "session:authenticate" || live(socket)) next();
-      else {
+      if (packet[0] !== "session:authenticate" && !live(socket)) {
         acknowledge(packet.at(-1), { ok: false, error: "unauthorized" });
         socket.disconnect(true);
+        return;
       }
+      if (!services.abuse) return next();
+      function limited() {
+        log("socket.rate_limited");
+        acknowledge(packet.at(-1), { ok: false, error: "rate_limited" });
+      }
+      if (pendingBudgets >= 8) return limited();
+      pendingBudgets++;
+      void services.abuse("user", userId, socketAction(packet[0])).then(retry => {
+        if (retry) limited();
+        else next();
+      }, () => acknowledge(packet.at(-1), { ok: false, error: "temporarily_unavailable" }))
+        .finally(() => { pendingBudgets--; });
     });
     calls.attach(socket, userId);
     socket.on("session:authenticate", async (token: unknown, callback: unknown) => {
@@ -416,6 +457,8 @@ export function createRealtimeGateway(
     socket.on("typing:stop", (payload: unknown) => { void typing("typing:stop", payload); });
 
     socket.on("disconnect", reason => {
+      recentDisconnects.set(deviceId, Date.now());
+      if (recentDisconnects.size > 4096) recentDisconnects.delete(recentDisconnects.keys().next().value!);
       clearTimeout(expiry);
       clearInterval(sessionCheck);
       if (!io.sockets.adapter.rooms.has(`user:${userId}`)) void publishPresence(false);

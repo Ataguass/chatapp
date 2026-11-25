@@ -1,0 +1,1979 @@
+{
+  "title": "Chatapp Socket.IO v1",
+  "path": "/socket.io/",
+  "protocol": "Socket.IO v4 over Engine.IO v4",
+  "handshakeAuth": {
+    "type": "object",
+    "properties": {
+      "token": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "token"
+    ]
+  },
+  "maximumPacketBytes": 24576,
+  "description": "Reauthorize with the current session token before expiry. Rejoin rooms and sync after reconnect. Consumers deduplicate by message ID and sort by decimal position.",
+  "clientEvents": {
+    "session:authenticate": {
+      "payload": {
+        "type": "string"
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "type": "null"
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "conversation:join": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "conversationId"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "conversationId": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "conversationId"
+                ]
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "conversation:leave": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "conversationId"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "conversationId": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "required": [
+                  "conversationId"
+                ]
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "message:send": {
+      "payload": {
+        "$ref": "#/$defs/MessageSendEvent"
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "$ref": "#/$defs/MessageAckEvent"
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "message:edit": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "messageId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversationId",
+          "messageId",
+          "content"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "$ref": "#/$defs/MessageUpdatedEvent"
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "message:delete": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "messageId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "conversationId",
+          "messageId"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "$ref": "#/$defs/PublicMessage"
+                  },
+                  "changed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "message",
+                  "changed"
+                ]
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "message:reaction": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "messageId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "emoji": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conversationId",
+          "messageId",
+          "emoji",
+          "active"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/MessageReactionEvent"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "changed": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "changed"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "conversation:read": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "messageId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "conversationId",
+          "messageId"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "data": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/ConversationReadCursorEvent"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "advanced": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "advanced"
+                    ]
+                  }
+                ]
+              }
+            },
+            "required": [
+              "ok",
+              "data"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "typing:start": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "conversationId"
+        ]
+      }
+    },
+    "typing:stop": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "conversationId"
+        ]
+      }
+    },
+    "call:start": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "callId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "conversationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "$ref": "#/$defs/CallKind"
+          }
+        },
+        "required": [
+          "callId",
+          "conversationId",
+          "kind"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "call:accept": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "callId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "callId"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "call:end": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "callId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "callId"
+        ]
+      }
+    },
+    "call:signal": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "callId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "signal": {
+            "$ref": "#/$defs/CallSignal"
+          }
+        },
+        "required": [
+          "callId",
+          "signal"
+        ]
+      }
+    }
+  },
+  "serverEvents": {
+    "conversation:created": {
+      "$ref": "#/$defs/ConversationSummary"
+    },
+    "conversation:invalidated": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "conversationId"
+      ]
+    },
+    "conversation:read": {
+      "$ref": "#/$defs/ConversationReadCursorEvent"
+    },
+    "conversation:delivered": {
+      "$ref": "#/$defs/DeliveryCursorEvent"
+    },
+    "message:new": {
+      "$ref": "#/$defs/PublicMessage"
+    },
+    "message:ack": {
+      "$ref": "#/$defs/MessageAckEvent"
+    },
+    "message:updated": {
+      "$ref": "#/$defs/MessageUpdatedEvent"
+    },
+    "message:deleted": {
+      "$ref": "#/$defs/MessageDeletedEvent"
+    },
+    "message:reaction": {
+      "$ref": "#/$defs/MessageReactionEvent"
+    },
+    "message:hidden": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "messageIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "required": [
+        "conversationId",
+        "messageIds"
+      ]
+    },
+    "typing:start": {
+      "$ref": "#/$defs/TypingEvent"
+    },
+    "typing:stop": {
+      "$ref": "#/$defs/TypingEvent"
+    },
+    "presence:update": {
+      "$ref": "#/$defs/ConversationPresence"
+    },
+    "group:member_added": {
+      "$ref": "#/$defs/GroupMemberEvent"
+    },
+    "group:member_removed": {
+      "$ref": "#/$defs/GroupMemberRemovedEvent"
+    },
+    "group:role_changed": {
+      "$ref": "#/$defs/GroupMemberEvent"
+    },
+    "group:updated": {
+      "$ref": "#/$defs/GroupConversationUpdatedEvent"
+    },
+    "call:incoming": {
+      "$ref": "#/$defs/CallInvitation"
+    },
+    "call:accepted": {
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "callId"
+      ]
+    },
+    "call:signal": {
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "signal": {
+          "$ref": "#/$defs/CallSignal"
+        }
+      },
+      "required": [
+        "callId",
+        "signal"
+      ]
+    },
+    "call:ended": {
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectCallEndReason"
+            },
+            {
+              "const": "answered_elsewhere"
+            }
+          ]
+        }
+      },
+      "required": [
+        "callId",
+        "reason"
+      ]
+    }
+  },
+  "$defs": {
+    "HealthResponse": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "anyOf": [
+            {
+              "const": "live"
+            },
+            {
+              "const": "ready"
+            },
+            {
+              "const": "unavailable"
+            }
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "DevicePlatform": {
+      "anyOf": [
+        {
+          "const": "android"
+        },
+        {
+          "const": "ios"
+        },
+        {
+          "const": "web"
+        },
+        {
+          "const": "desktop"
+        }
+      ]
+    },
+    "AccountDevice": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "platform": {
+          "$ref": "#/$defs/DevicePlatform"
+        },
+        "deviceName": {
+          "type": "string"
+        },
+        "lastSeenAt": {
+          "type": "string"
+        },
+        "current": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "platform",
+        "deviceName",
+        "lastSeenAt",
+        "current"
+      ]
+    },
+    "PublicUser": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "avatarUrl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "bio": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "username",
+        "displayName",
+        "avatarUrl",
+        "bio",
+        "createdAt"
+      ]
+    },
+    "AuthSessionResponse": {
+      "type": "object",
+      "properties": {
+        "accessToken": {
+          "type": "string"
+        },
+        "accessExpiresAt": {
+          "type": "string"
+        },
+        "refreshToken": {
+          "type": "string"
+        },
+        "refreshExpiresAt": {
+          "type": "string"
+        },
+        "user": {
+          "$ref": "#/$defs/PublicUser"
+        }
+      },
+      "required": [
+        "accessToken",
+        "accessExpiresAt",
+        "refreshToken",
+        "refreshExpiresAt",
+        "user"
+      ]
+    },
+    "GoogleSignupGrantResponse": {
+      "type": "object",
+      "properties": {
+        "signupGrant": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "signupGrant",
+        "expiresAt"
+      ]
+    },
+    "GoogleLinkStatusResponse": {
+      "type": "object",
+      "properties": {
+        "linked": {
+          "type": "boolean"
+        },
+        "hasPassword": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "linked",
+        "hasPassword"
+      ]
+    },
+    "ConversationSummary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "type": {
+          "anyOf": [
+            {
+              "const": "direct"
+            },
+            {
+              "const": "group"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "participants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PublicUser"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "title",
+        "createdAt",
+        "participants"
+      ]
+    },
+    "GroupMemberEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "const": "owner"
+            },
+            {
+              "const": "admin"
+            },
+            {
+              "const": "member"
+            }
+          ]
+        }
+      },
+      "required": [
+        "conversationId",
+        "userId",
+        "role"
+      ]
+    },
+    "GroupMemberRemovedEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId",
+        "userId"
+      ]
+    },
+    "GroupConversationUpdatedEvent": {
+      "type": "object",
+      "properties": {
+        "conversation": {
+          "$ref": "#/$defs/ConversationSummary"
+        }
+      },
+      "required": [
+        "conversation"
+      ]
+    },
+    "PublicMessage": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "position": {
+          "type": "string"
+        },
+        "senderId": {
+          "type": "string"
+        },
+        "clientMessageId": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "forwarded": {
+          "type": "boolean"
+        },
+        "replyToMessageId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "replyTo": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "senderId": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "deletedAt": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "senderId",
+                "content",
+                "deletedAt"
+              ]
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "reactions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MessageReactionSummary"
+          }
+        },
+        "type": {
+          "anyOf": [
+            {
+              "const": "text"
+            },
+            {
+              "const": "image"
+            },
+            {
+              "const": "video"
+            },
+            {
+              "const": "audio"
+            },
+            {
+              "const": "document"
+            }
+          ]
+        },
+        "attachment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PublicAttachment"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "editedAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "deletedAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "conversationId",
+        "position",
+        "senderId",
+        "clientMessageId",
+        "content",
+        "replyToMessageId",
+        "replyTo",
+        "reactions",
+        "type",
+        "attachment",
+        "createdAt",
+        "editedAt",
+        "deletedAt"
+      ]
+    },
+    "PublicAttachment": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "fileName": {
+          "type": "string"
+        },
+        "contentType": {
+          "type": "string"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "const": "image"
+            },
+            {
+              "const": "video"
+            },
+            {
+              "const": "audio"
+            },
+            {
+              "const": "document"
+            }
+          ]
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "downloadPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "fileName",
+        "contentType",
+        "category",
+        "sizeBytes",
+        "downloadPath"
+      ]
+    },
+    "MessageReactionSummary": {
+      "type": "object",
+      "properties": {
+        "emoji": {
+          "type": "string"
+        },
+        "count": {
+          "type": "number"
+        },
+        "reactedByMe": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "emoji",
+        "count",
+        "reactedByMe"
+      ]
+    },
+    "MessageReactionEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "emoji": {
+          "type": "string"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "count": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "conversationId",
+        "messageId",
+        "userId",
+        "emoji",
+        "active",
+        "count"
+      ]
+    },
+    "MessageUpdatedEvent": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/PublicMessage"
+        }
+      },
+      "required": [
+        "message"
+      ]
+    },
+    "MessageDeletedEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "deletedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId",
+        "messageId",
+        "deletedAt"
+      ]
+    },
+    "MessagePage": {
+      "type": "object",
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PublicMessage"
+          }
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "messages",
+        "nextCursor"
+      ]
+    },
+    "ConversationPage": {
+      "type": "object",
+      "properties": {
+        "conversations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConversationSummary"
+          }
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "conversations",
+        "nextCursor"
+      ]
+    },
+    "MessageSyncPage": {
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "type": "string"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PublicMessage"
+          }
+        },
+        "removedMessageIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "cursor",
+        "hasMore",
+        "messages",
+        "removedMessageIds"
+      ]
+    },
+    "StoryVisibility": {
+      "anyOf": [
+        {
+          "const": "everyone"
+        },
+        {
+          "const": "connections"
+        },
+        {
+          "const": "selected"
+        },
+        {
+          "const": "excluded"
+        }
+      ]
+    },
+    "ConversationPresence": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "lastSeenAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "userId",
+        "online",
+        "lastSeenAt"
+      ]
+    },
+    "DeliveryCursor": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        },
+        "lastDeliveredMessageId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "lastDeliveredPosition": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "deliveredAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "userId",
+        "lastDeliveredMessageId",
+        "lastDeliveredPosition",
+        "deliveredAt"
+      ]
+    },
+    "DeliveryCursorEvent": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/DeliveryCursor"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "conversationId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "conversationId"
+          ]
+        }
+      ]
+    },
+    "StoryPrivacy": {
+      "type": "object",
+      "properties": {
+        "visibility": {
+          "$ref": "#/$defs/StoryVisibility"
+        },
+        "userIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "visibility",
+        "userIds"
+      ]
+    },
+    "PublicStory": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "author": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "username": {
+              "type": "string"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "avatarUrl": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "const": null
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "username",
+            "displayName",
+            "avatarUrl"
+          ]
+        },
+        "type": {
+          "anyOf": [
+            {
+              "const": "text"
+            },
+            {
+              "const": "image"
+            },
+            {
+              "const": "video"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "viewed": {
+          "type": "boolean"
+        },
+        "media": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "contentType": {
+                  "type": "string"
+                },
+                "sizeBytes": {
+                  "type": "number"
+                },
+                "downloadPath": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "contentType",
+                "sizeBytes",
+                "downloadPath"
+              ]
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "author",
+        "type",
+        "text",
+        "createdAt",
+        "expiresAt",
+        "viewed",
+        "media"
+      ]
+    },
+    "CallKind": {
+      "anyOf": [
+        {
+          "const": "voice"
+        },
+        {
+          "const": "video"
+        }
+      ]
+    },
+    "DirectCallEndReason": {
+      "anyOf": [
+        {
+          "const": "ended"
+        },
+        {
+          "const": "declined"
+        },
+        {
+          "const": "no_answer"
+        },
+        {
+          "const": "disconnected"
+        },
+        {
+          "const": "offline"
+        },
+        {
+          "const": "interrupted"
+        },
+        {
+          "const": "unavailable"
+        }
+      ]
+    },
+    "DirectCallRecord": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "callerId": {
+          "type": "string"
+        },
+        "recipientId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/CallKind"
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "acceptedAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "endedAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "endReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DirectCallEndReason"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "conversationId",
+        "callerId",
+        "recipientId",
+        "kind",
+        "startedAt",
+        "acceptedAt",
+        "endedAt",
+        "endReason"
+      ]
+    },
+    "CallIceConfiguration": {
+      "type": "object",
+      "properties": {
+        "iceServers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "urls": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "username": {
+                "type": "string"
+              },
+              "credential": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "urls"
+            ]
+          }
+        },
+        "expiresAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "iceServers",
+        "expiresAt"
+      ]
+    },
+    "CallInvitation": {
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "callerId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/CallKind"
+        }
+      },
+      "required": [
+        "callId",
+        "conversationId",
+        "callerId",
+        "kind"
+      ]
+    },
+    "CallSignal": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "description": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "anyOf": [
+                    {
+                      "const": "offer"
+                    },
+                    {
+                      "const": "answer"
+                    }
+                  ]
+                },
+                "sdp": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sdp"
+              ]
+            }
+          },
+          "required": [
+            "description"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "candidate": {
+              "type": "object",
+              "properties": {
+                "candidate": {
+                  "type": "string"
+                },
+                "sdpMid": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                },
+                "sdpMLineIndex": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                },
+                "usernameFragment": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "const": null
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "candidate"
+              ]
+            }
+          },
+          "required": [
+            "candidate"
+          ]
+        }
+      ]
+    },
+    "MessageSendEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "clientMessageId": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "replyToMessageId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "conversationId",
+        "clientMessageId",
+        "content"
+      ]
+    },
+    "MessageAckEvent": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "$ref": "#/$defs/PublicMessage"
+        },
+        "created": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "message",
+        "created"
+      ]
+    },
+    "TypingEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId",
+        "userId"
+      ]
+    },
+    "ConversationReadCursorEvent": {
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string"
+        },
+        "userId": {
+          "type": "string"
+        },
+        "lastReadMessageId": {
+          "type": "string"
+        },
+        "readAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversationId",
+        "userId",
+        "lastReadMessageId",
+        "readAt"
+      ]
+    },
+    "ConversationReadCursorView": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        },
+        "lastReadMessageId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "readAt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "const": null
+            }
+          ]
+        }
+      },
+      "required": [
+        "userId",
+        "lastReadMessageId",
+        "readAt"
+      ]
+    },
+    "ApiError": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ]
+    }
+  }
+}

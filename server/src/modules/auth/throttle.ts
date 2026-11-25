@@ -22,6 +22,7 @@ const consume = `
 `;
 
 const limits = {
+  refresh: { source: [360, 60] },
   register: { source: [20, 900] },
   login: { source: [120, 300], account: [12, 900] },
   recover: { source: [40, 900], account: [8, 900] },

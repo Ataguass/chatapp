@@ -1,6 +1,8 @@
 import { PrismaClient } from "@prisma/client";
 import { Redis } from "ioredis";
 import { readdirSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import type { Logger } from "./log.ts";
 import { createReadiness } from "./readiness.ts";
 import type { settings } from "../config/settings.ts";
@@ -18,6 +20,11 @@ export function openServices(config: ReturnType<typeof settings>, log: Logger) {
   redis.on("error", () => {});
   const health = createReadiness({
     postgresql: async () => {
+      const restorePending = await stat(join(config.mediaStoragePath, ".restore-in-progress")).then(() => true, error => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      });
+      if (restorePending) throw new Error("Media restoration in progress");
       const rows = await db.$queryRaw<{ migration_name: string; finished_at: Date | null }[]>`
         SELECT migration_name, finished_at FROM public._prisma_migrations WHERE rolled_back_at IS NULL`;
       const applied = new Set(rows.filter(row => row.finished_at).map(row => row.migration_name));

@@ -505,10 +505,11 @@ test("a socket join waiting behind membership removal cannot replenish the revok
     await release.promise;
   });
   const context = await auth.authenticate(member.token);
+  const pid = await locked.promise;
   const join = socket.ack("conversation:join", { conversationId: group.id });
   const send = assert.rejects(messages.send(group.id, member.id,
     { content: "After pending removal", clientMessageId: randomUUID() }, undefined, context), { code: "conversation_access_denied" });
-  try { await waitForLockHeldBy(await locked.promise); } finally { release.resolve(); }
+  try { await waitForLockHeldBy(pid); } finally { release.resolve(); }
   await revoke;
   await send;
   assert.equal((await join).error, "conversation_access_denied");
@@ -527,9 +528,10 @@ test("leaving a room cancels an in-flight join and allows a later explicit join"
     locked.resolve(pid);
     await release.promise;
   });
+  const pid = await locked.promise;
   const join = socket.ack("conversation:join", { conversationId: group.id });
   try {
-    await waitForLockHeldBy(await locked.promise);
+    await waitForLockHeldBy(pid);
     assert.equal((await socket.ack("conversation:leave", { conversationId: group.id })).ok, true);
   } finally { release.resolve(); }
   await hold;
@@ -578,8 +580,9 @@ test("a write waiting on session revocation is denied and the revoked socket dis
     await release.promise;
   });
   const input = { clientMessageId: randomUUID(), content: "Stale session" };
+  const pid = await entered.promise;
   const send = assert.rejects(messages.send(group.id, member.id, input, undefined, context), { code: "unauthorized" });
-  try { await waitForLockHeldBy(await entered.promise); } finally { release.resolve(); }
+  try { await waitForLockHeldBy(pid); } finally { release.resolve(); }
   await revoke;
   await send;
   assert.equal(await db.message.count({ where: { conversationId: group.id } }), 0);
@@ -606,10 +609,11 @@ test("socket expiry disconnects at the access deadline and an expired snapshot c
     await release.promise;
   });
   const deadlineContext = await auth.authenticate(member.token);
+  const pid = await locked.promise;
   const during = assert.rejects(messages.send(group.id, member.id,
     { clientMessageId: randomUUID(), content: "Expires waiting for access" }, undefined, deadlineContext), { code: "unauthorized" });
   try {
-    await waitForLockHeldBy(await locked.promise);
+    await waitForLockHeldBy(pid);
     await socket.closed();
   } finally { release.resolve(); }
   await hold;

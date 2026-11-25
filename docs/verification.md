@@ -1,5 +1,51 @@
 # Backend verification
 
+## Phase 2 native and reliability checks
+
+Phase 2 branches from `81682865822b4b21ad0b14eb430a9eea1a04bc81`, the preserved Phase 1 implementation. Local verification used disposable Docker projects with synthetic accounts and media, Node 24.22.3, PostgreSQL 16, Redis 7.4, and Caddy 2.10.2. The device client exercised Android, iOS and desktop platform values and used the real REST and Socket.IO transports.
+
+| Check | Observed result |
+| --- | --- |
+| Regression suite | 108 passed, including all 103 Phase 1 tests. TypeScript, Prisma validation, migration deploy and schema drift checks passed. One interim lock-order regression started its competing write before the fixture held the target lock. The test now waits for that lock before starting the write. |
+| Contracts | The generated OpenAPI 3.1 document passed `openapi-spec-validator` 0.7.2 and covers 91 operations. Socket.IO schemas cover 14 incoming and 21 outgoing events. The regression suite checks route coverage, schema regeneration, and representative wire envelopes. |
+| Production images and ARM64 | The Linux amd64 API and web images built. Buildx produced a Linux ARM64 API image. An emulated runtime smoke ran as UID `1000` against disposable PostgreSQL and Redis, applied all 22 migrations with zero drift, and passed native registration, bearer authentication, Socket.IO and graceful shutdown. |
+| HTTPS and protocol | An isolated Caddy site trusted by a local CA forwarded bearer headers and upgraded Socket.IO. Native ingress returned `404` for `/metrics` and `/health/ready`. The private beta still required its browser password. |
+| Identity | Exactly one concurrent refresh succeeded. Replaying the consumed token after simulating lost delivery returned `401`. Signing in recovered access with the same installation device. The current push token replaced the older one. FCM stayed disabled. |
+| Durable messaging | The native fixture recovered a committed send with a lost acknowledgement after transport interruption and a real API process restart. It checked duplicate and out-of-order application, direct and group writes, edits, reactions, redaction, read cursors, and byte-identical attachment download. |
+| Abuse and monitoring | The native test exercised HTTP `429`, a socket budget denial, and loopback-only metrics. During separate PostgreSQL and Redis outages, liveness stayed `200`, readiness returned `503`, and the bearer API returned a retryable `503`. Restarting each dependency restored readiness. |
+| Upgrade and recovery | The 20-migration Phase 1 fixture upgraded to 22 migrations. Runtime database permissions and UID `1000` remained in use. An age-encrypted snapshot restored to a fresh project with the original account IDs, password sign-in, access token, message IDs and positions, and attachment bytes. Removing a referenced media file kept the damaged target unready. A separate test verified project-scoped retention and preservation of the previous freshness marker after failed encryption. |
+
+A transactional outbox was evaluated for realtime delivery. The restart and missed-broadcast tests reconciled to the persisted message and revision state. The current mobile contract uses Socket.IO as a live update path and PostgreSQL sync for authoritative recovery. Durable downstream delivery requirements, if introduced, would trigger a separate outbox decision.
+
+### PostgreSQL query plans
+
+`infrastructure/scripts/benchmark-chatapp.sql` seeded 20,000 messages, 100 group members and installations, 25,000 expired sessions, and 100 active sessions. The times below are PostgreSQL execution times for a sampled run, with the working set already analyzed. They exclude network and application latency.
+
+| Query | Execution time |
+| --- | ---: |
+| History page using the existing message-position index | 0.065 ms |
+| Sync page using the existing revision index | 0.044 ms |
+| Active membership lookup | 0.020 ms |
+| Push fan-out eligibility | 2.165 ms |
+| Cleanup candidate query before the trial index | 9.261 ms |
+| Cleanup candidate query with `(expires_at, id)` | 0.095 ms |
+
+The expiry query moved from a sequential scan and sort to an index scan. Phase 2 adds only that measured performance index. Installation uniqueness is a separate correctness constraint.
+
+### Staged local load test
+
+`server/scripts/staged-load.ts` used a single API replica with the production Compose CPU limit of 0.75 vCPU, a 48-member synthetic group, and an eight-connection runtime pool. Each active client attempted one 20-message HTTP history request and one acknowledged socket send per second. Stages lasted about nine seconds including the final requests. The Docker Desktop host was running an ARM64 build concurrently. Results characterize this local workload.
+
+| Connected clients | HTTP / socket successes per second | HTTP p50 / p95 / p99 ms | Socket ACK p50 / p95 / p99 ms | Errors | Peak runtime DB connections |
+| ---: | --- | --- | --- | ---: | ---: |
+| 8 | 7.27 / 7.27 | 21.46 / 35.32 / 39.83 | 17.38 / 25.87 / 31.41 | 0 | 3 |
+| 24 | 21.65 / 21.65 | 17.02 / 31.18 / 40.77 | 13.34 / 21.96 / 33.20 | 0 | 8 |
+| 48 | 34.50 / 34.50 | 1201.18 / 1887.15 / 1911.54 | 577.13 / 1233.75 / 1299.14 | 0 | 8 |
+
+At 48 clients, sampled peaks were 79.69% CPU and 102 MiB for the API, 38.89% and 81.15 MiB for PostgreSQL, and 3.17% and 3.91 MiB for Redis. The eight-connection runtime pool was observed at its configured ceiling. The 48-client latency marks saturation in this workload. Re-measure on Oracle under ordinary n8n and Hermes traffic before using these numbers for a production canary.
+
+Live Firebase, physical devices, Oracle canary execution, and verification against an actual off-host backup destination remain separate release gates. The encrypted archive test used a simulated off-host directory and a disposable identity. [Deployment and recovery procedure](deployment.md#phase-2-native-ingress-and-operations)
+
 ## Phase 1 release hardening
 
 The implementation branch is `codex/chatapp-phase-1`, based on `24dc9cb2ff66e8ce7c2e27dd73d32892f0c81e24`. The Oracle branch and the original Google-auth branch were preserved. Checks used Docker Desktop on Linux amd64 with Node 24.22.3, PostgreSQL 16 and Redis 7.4. Provider tests used synthetic credentials and HTTP responses. The Compose rehearsal used disposable projects, volumes and fixture accounts.

@@ -33,7 +33,7 @@ services:
     command:
       - >-
         exec redis-server --save "" --appendonly no --maxmemory 192mb
-        --maxmemory-policy allkeys-lru
+        --maxmemory-policy noeviction
         --requirepass "$$(cat /run/secrets/redis_password)"
     secrets:
       - redis_password

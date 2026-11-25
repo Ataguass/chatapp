@@ -1,0 +1,16 @@
+# Dedicated TLS signup, authenticated API and Socket.IO ingress for native clients.
+{$CHATAPP_NATIVE_HOST} {
+	@api path /v1/* /socket.io /socket.io/*
+	handle @api {
+		header Strict-Transport-Security "max-age=31536000"
+		reverse_proxy {$CHATAPP_NATIVE_UPSTREAM:127.0.0.1:4080} {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 40s
+			}
+		}
+	}
+	handle {
+		respond 404
+	}
+}

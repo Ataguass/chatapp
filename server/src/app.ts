@@ -15,7 +15,9 @@ import type {
   MessageUpdatedEvent,
   PublicMessage,
 } from "@messaging/contracts";
-import type { Logger } from "./infrastructure/log.ts";
+import { withRequestId, type Logger } from "./infrastructure/log.ts";
+import { httpAction, type AbuseLimiter } from "./infrastructure/abuse-limits.ts";
+import { isDependencyFailure } from "./infrastructure/dependency-failure.ts";
 import type { AuthControls, AuthService } from "./modules/auth/router.ts";
 import { createAuthRouter, requireAuth } from "./modules/auth/router.ts";
 import { createGoogleRouter } from "./modules/auth/google-router.ts";
@@ -42,6 +44,7 @@ import { createNotificationsRouter } from "./modules/notifications/router.ts";
 import type { NotificationService } from "./modules/notifications/service.ts";
 
 type ApiServices = {
+  abuse?: AbuseLimiter;
   auth: AuthService;
   authControls?: AuthControls;
   googleAuth?: GoogleAuthService;
@@ -91,6 +94,22 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
     res.on("finish", () => log("http.request", {
       requestId, route, status: res.statusCode, durationMs: Math.round(performance.now() - started),
     }));
+    withRequestId(requestId, next);
+  });
+  app.use(async (req, res, next) => {
+    const path = req.path.toLowerCase().replace(/\/$/, "");
+    const limit = api?.abuse;
+    if (!limit || !path.startsWith("/v1/")) return next();
+    const action = httpAction(req.method, path);
+    async function enforce(scope: "source" | "user", id: string) {
+      const retry = await limit!(scope, id, action);
+      if (retry) {
+        res.set("Retry-After", String(retry));
+        throw new HttpError(429, "rate_limited");
+      }
+    }
+    await enforce("source", req.ip ?? req.socket.remoteAddress ?? "unknown");
+    res.locals.enforceUserBudget = (id: string) => enforce("user", id);
     next();
   });
   app.use(express.json({ limit: "16kb", strict: true }));
@@ -136,11 +155,20 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
     }, api.attachments, api.presence));
   }
   app.use((_req, res) => { res.status(404).json({ error: "not_found" }); });
-  const onError: ErrorRequestHandler = (_error, _req, res, next) => {
-    if (res.headersSent) return next(_error);
+  const onError: ErrorRequestHandler = (_error, _req, res, _next) => {
+    if (res.headersSent) {
+      log("http.response_interrupted", { requestId: res.get("X-Request-Id") });
+      res.destroy();
+      return;
+    }
     if (_error instanceof HttpError) {
+      if (_error.status === 503) res.set("Retry-After", "3");
       if (_error.status === 413) res.set("Connection", "close");
       res.status(_error.status).json({ error: _error.code });
+      return;
+    }
+    if (isDependencyFailure(_error)) {
+      res.set("Retry-After", "3").status(503).json({ error: "temporarily_unavailable" });
       return;
     }
     if (_error instanceof SyntaxError && "body" in _error) {

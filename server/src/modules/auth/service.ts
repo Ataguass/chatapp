@@ -7,6 +7,7 @@ import { lockActiveAccount, markAccountChanged, requireCurrentSession } from "./
 const ACCESS_LIFETIME_MS = 15 * 60 * 1000;
 const REFRESH_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 const usernamePattern = /^[a-z0-9_]{3,32}$/;
+const installationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const platforms = new Set<DevicePlatform>(["android", "ios", "web", "desktop"]);
 
 export class HttpError extends Error {
@@ -21,7 +22,7 @@ export class HttpError extends Error {
   }
 }
 
-export type DeviceDetails = { platform: DevicePlatform; deviceName: string };
+export type DeviceDetails = { platform: DevicePlatform; deviceName: string; installationId?: string };
 export type Credentials = DeviceDetails & { username: string; password: string };
 export type Registration = Credentials & { displayName: string };
 
@@ -91,7 +92,8 @@ export async function confirmCurrentPassword(db: PrismaClient, context: AuthCont
 
 export function validateDevice(device: DeviceDetails) {
   if (!platforms.has(device.platform) || !device.deviceName.trim() ||
-      device.deviceName.trim().length > 120) {
+      device.deviceName.trim().length > 120 ||
+      (device.installationId !== undefined && !installationIdPattern.test(device.installationId))) {
     throw new HttpError(400, "invalid_device");
   }
 }
@@ -121,9 +123,12 @@ export async function createSession(db: Prisma.TransactionClient, user: {
   const refreshToken = createToken();
   const accessExpiresAt = new Date(now.getTime() + ACCESS_LIFETIME_MS);
   const refreshExpiresAt = new Date(now.getTime() + REFRESH_LIFETIME_MS);
-  const device = await db.userDevice.create({
-    data: { userId: user.id, platform: deviceDetails.platform, deviceName: deviceDetails.deviceName.trim() },
-  });
+  const installationId = deviceDetails.installationId?.toLowerCase();
+  const deviceData = { platform: deviceDetails.platform, deviceName: deviceDetails.deviceName.trim(), lastSeenAt: now };
+  const device = installationId ? await db.userDevice.upsert({
+    where: { userId_installationId: { userId: user.id, installationId } },
+    create: { userId: user.id, installationId, ...deviceData }, update: deviceData,
+  }) : await db.userDevice.create({ data: { userId: user.id, ...deviceData } });
   await db.userSession.create({
     data: {
       userId: user.id,
@@ -195,10 +200,11 @@ export function createAuthService(db: PrismaClient) {
       }
       const accessToken = createToken();
       const nextRefreshToken = createToken();
-      const accessExpiresAt = new Date(now.getTime() + ACCESS_LIFETIME_MS);
-      const refreshExpiresAt = new Date(now.getTime() + REFRESH_LIFETIME_MS);
-      await db.$transaction(async tx => {
+      return db.$transaction(async tx => {
         if (!await lockActiveAccount(tx, session.userId)) throw new HttpError(401, "invalid_refresh_token");
+        const [{ now }] = await tx.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+        const accessExpiresAt = new Date(now.getTime() + ACCESS_LIFETIME_MS);
+        const refreshExpiresAt = new Date(now.getTime() + REFRESH_LIFETIME_MS);
         const rotated = await tx.userSession.updateMany({
           where: { id: session.id, refreshTokenHash: hash, revokedAt: null, expiresAt: { gt: now } },
           data: {
@@ -213,9 +219,8 @@ export function createAuthService(db: PrismaClient) {
           where: { id: session.deviceId, userId: session.userId, lastSeenAt: { lt: now } },
           data: { lastSeenAt: now },
         });
+        return sessionResponse(session.device.user, accessToken, nextRefreshToken, accessExpiresAt, refreshExpiresAt);
       });
-      return sessionResponse(session.device.user, accessToken, nextRefreshToken,
-        accessExpiresAt, refreshExpiresAt);
     },
 
     async authenticate(accessToken: string): Promise<AuthContext> {

@@ -105,7 +105,7 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
         }
         const expiresAt = await claimGoogleEvent(tx, proof);
         const signupGrant = await issueGoogleGrant(tx, {
-          ...identityKey, purpose: "signup", expiresAt, platform: device.platform, deviceName: device.deviceName.trim(),
+          ...identityKey, purpose: "signup", expiresAt, platform: device.platform, deviceName: device.deviceName.trim(), installationId: device.installationId,
         });
         return { status: 202, body: { signupGrant, expiresAt: expiresAt.toISOString() } };
       });
@@ -135,6 +135,7 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
           if (link.count !== 1) throw new HttpError(401, "invalid_google_grant");
           return createSession(tx, user, {
             platform: grant.platform as DeviceDetails["platform"], deviceName: grant.deviceName,
+            installationId: grant.installationId ?? undefined,
           }, "new");
         });
       } catch (error) {

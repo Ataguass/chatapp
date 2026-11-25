@@ -1,3 +1,11 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const correlation = new AsyncLocalStorage<string>();
+
+export function withRequestId(requestId: string, work: () => void) {
+  correlation.run(requestId, work);
+}
+
 type Fields = {
   requestId?: string;
   route?: "live" | "ready" | "auth" | "users" | "push" | "conversations" | "messages" | "stories" | "media" | "calls" |
@@ -13,5 +21,6 @@ type Fields = {
 
 export type Logger = (event: string, fields?: Fields) => void;
 export const log: Logger = (event, fields = {}) => {
-  process.stdout.write(JSON.stringify({ time: new Date().toISOString(), event, ...fields }) + "\n");
+  process.stdout.write(JSON.stringify({ time: new Date().toISOString(), event, ...fields,
+    requestId: fields.requestId ?? correlation.getStore() }) + "\n");
 };

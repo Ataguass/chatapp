@@ -1,9 +1,12 @@
 import { createServer } from "node:http";
 import { createApp } from "./app.ts";
 import { settings } from "./config/settings.ts";
-import { log } from "./infrastructure/log.ts";
+import { log as writeLog } from "./infrastructure/log.ts";
+import { createAbuseLimits } from "./infrastructure/abuse-limits.ts";
+import { createOperations } from "./infrastructure/operations.ts";
 import { openServices } from "./infrastructure/services.ts";
 import { createAuthService } from "./modules/auth/service.ts";
+import { createSessionCleanup } from "./modules/auth/session-cleanup.ts";
 import { createAccountLifecycle } from "./modules/auth/account-lifecycle.ts";
 import { createGoogleAuthCleanup } from "./modules/auth/google-cleanup.ts";
 import { createGoogleAuthService } from "./modules/auth/google-service.ts";
@@ -27,12 +30,16 @@ import { createAdminService, systemAdminIds } from "./modules/admin/service.ts";
 
 function start() {
   const config = settings(process.env);
+  const operations = createOperations(writeLog);
+  const log = operations.log;
   const ice = readIceSettings(process.env);
   const adminIds = systemAdminIds(process.env.SYSTEM_ADMIN_USER_IDS);
   const googleVerifier = config.googleAuth.mode === "disabled" ? undefined :
     createFirebaseGoogleVerifier(config.googleAuth.projectId, config.googleAuth.credentialsFile);
   const services = openServices(config, log);
+  const abuse = createAbuseLimits(services.redis);
   const auth = createAuthService(services.db);
+  const sessionCleanup = createSessionCleanup(services.db, log);
   const googleAuth = googleVerifier && createGoogleAuthService(services.db, googleVerifier, config.googleAuth.mode);
   const googleCleanup = googleAuth && createGoogleAuthCleanup(services.db, log);
   const notifications = createNotificationService(services.db, {
@@ -57,6 +64,7 @@ function start() {
   let realtime: ReturnType<typeof createRealtimeGateway> | undefined;
   const presence = createPresenceService(services.db, userId => realtime?.sockets.adapter.rooms.has(`user:${userId}`) ?? false);
   const app = createApp(services.ready, log, {
+    abuse,
     auth,
     googleAuth,
     authControls: {
@@ -120,18 +128,26 @@ function start() {
   const server = createServer(app);
   server.headersTimeout = 10000;
   server.requestTimeout = 30000;
-  const gateway = createRealtimeGateway(server, { auth, messages, presence, callHistory }, config.socketAllowedOrigins, log);
+  const gateway = createRealtimeGateway(server, { auth, messages, presence, callHistory, abuse,
+    trustedProxyIps: config.trustedProxyIps }, config.socketAllowedOrigins, log);
   realtime = gateway;
+  const ops = config.opsPort ? operations.listen(config.opsPort, {
+    ready: services.ready, dependencyStatus: services.dependencyStatus,
+    sockets: () => ({ authenticated: gateway.sockets.sockets.size, transport: gateway.engine.clientsCount }),
+    db: services.db, mediaPath: config.mediaStoragePath, diskReserve: config.mediaCapacity.reserveBytes,
+    backupSuccessFile: config.backupSuccessFile,
+  }) : undefined;
   let stopping = false;
   function stop(reason: string, exitCode = 0) {
     if (stopping) return;
     stopping = true;
     services.drain();
+    ops?.close();
     log("server.stopping", { reason });
     const hardDeadline = setTimeout(() => process.exit(1), 10000);
     gateway.close(async () => {
       try {
-        await Promise.all([mediaCleanup.close(), googleCleanup?.close(), pushWorker?.close(), callHistory.flush()]);
+        await Promise.all([mediaCleanup.close(), sessionCleanup.close(), googleCleanup?.close(), pushWorker?.close(), callHistory.flush()]);
         await services.close();
         process.exitCode = exitCode;
       } catch {
@@ -150,6 +166,6 @@ function start() {
 try {
   start();
 } catch {
-  log("server.start_failed");
+  writeLog("server.start_failed");
   process.exitCode = 1;
 }

@@ -166,6 +166,7 @@ export function createNotificationService(db: PrismaClient, config: FcmSettings,
           id: sessionId, userId, deviceId, revokedAt: null, accessExpiresAt: { gt: now }, expiresAt: { gt: now },
         }, select: { id: true } });
         if (!user || !session) throw new HttpError(401, "unauthorized");
+        await tx.pushToken.deleteMany({ where: { userId, deviceId, token: { not: value } } });
         await tx.pushToken.upsert({
           where: { token: value },
           create: { token: value, userId, deviceId, provider: "fcm" },

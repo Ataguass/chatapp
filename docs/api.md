@@ -2,6 +2,22 @@
 
 Base path: `/v1`. Authentication uses opaque bearer access tokens. Send JSON request bodies with `Content-Type: application/json`.
 
+The machine-readable contracts are [OpenAPI 3.1](../server/contracts/openapi.json) and [Socket.IO events and acknowledgements](../server/contracts/socketio.json). Run `node scripts/contracts.mjs` from `server/` to regenerate them from the shared TypeScript types and route definitions in the generator.
+
+## Native integration
+
+Use the dedicated HTTPS API origin and send `Authorization: Bearer <accessToken>`. Use the current access token in Socket.IO `auth.token`. Refresh before expiry and send `session:authenticate` with the new access token or reconnect. Store both tokens atomically in Android Keystore-backed storage, iOS Keychain, or the desktop equivalent.
+
+Maintain one in-flight refresh per stored session. Exactly one concurrent request using the same refresh token can commit a new token pair. A second use returns `401 invalid_refresh_token`. When the outcome is unknown and the saved token is rejected, sign in again. An earlier token cannot recover the committed response.
+
+Send an optional random UUID v4 `installationId` on password registration or login and Google continuation. Persist it across launches, and generate a new ID on reinstall. The server scopes device reuse to the authenticated account and installation. Omitting it preserves the legacy per-sign-in device behavior. `PUT /push/tokens/current` replaces the previous token for that device while the session is active. Remove the token when notifications are disabled, and re-register after provider rotation. Outbound delivery stays disabled during Phase 2.
+
+Rejoin rooms on reconnect and catch up using `GET /conversations/{conversationId}/sync?after=<revision>` until `hasMore` is false. Store the revision together with the rows it represents. Deduplicate by the server message ID, order by numeric `position`, and reuse the same client message ID for a retried send. Read and delivery cursors have their own endpoints. Edits, reactions, and deletions reconcile through sync. A missing acknowledgement or live event leaves the committed message available through the durable read paths.
+
+Use `/conversations/page` for the native conversation list. The legacy `/conversations` endpoint returns the full list for existing clients.
+
+Respect `Retry-After` on `429` and `503`. A temporary dependency failure may return `503 temporarily_unavailable`. Retry safe operations with jitter and keep the original client message ID for idempotent writes. Socket acknowledgements can return `rate_limited` or `temporarily_unavailable`. A handshake can be refused before the namespace authentication step when its connection budget is exhausted.
+
 ## Authentication
 
 | Method | Endpoint | Purpose |

@@ -45,5 +45,5 @@ export function createReadiness(
     }
     return inFlight;
   }
-  return { ready, drain() { draining = true; } };
+  return { ready, dependencyStatus: () => ({ ...previous }), drain() { draining = true; } };
 }
