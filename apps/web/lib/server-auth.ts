@@ -5,13 +5,35 @@ const refreshCookie = "chat_refresh";
 const expiryCookie = "chat_access_expiry";
 const apiUrl = () => (process.env.MESSAGING_API_URL ?? "http://127.0.0.1:4080").replace(/\/$/, "");
 type CookieJar = Awaited<ReturnType<typeof cookies>>;
-type SessionPayload = {
+export type SessionPayload = {
   accessToken: string;
   accessExpiresAt: string;
   refreshToken: string;
   refreshExpiresAt: string;
 };
 const rotations = new Map<string, Promise<SessionPayload | null>>();
+
+export async function readSessionInput(request: Request) {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      size += chunk.value.byteLength;
+      if (size > 16 * 1024) {
+        void reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(chunk.value);
+    }
+    return JSON.parse(Buffer.concat(chunks, size).toString("utf8")) as unknown;
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 function cookieOptions(expires: Date) {
   return {

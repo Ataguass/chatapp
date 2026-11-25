@@ -8,6 +8,8 @@
     "start": "next start --hostname 127.0.0.1"
   },
   "dependencies": {
+    "@firebase/app": "0.16.2",
+    "@firebase/auth": "1.13.6",
     "@messaging/contracts": "workspace:*",
     "next": "16.4.6",
     "react": "19.3.0",

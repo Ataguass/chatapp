@@ -11,6 +11,10 @@ services:
     environment:
       CHAT_WEB_ORIGIN: ${CHAT_WEB_ORIGIN:?Set CHAT_WEB_ORIGIN to the beta HTTPS origin}
       MESSAGING_API_URL: http://api:4080
+      FIREBASE_WEB_API_KEY: ${FIREBASE_WEB_API_KEY:-}
+      FIREBASE_WEB_PROJECT_ID: ${FIREBASE_WEB_PROJECT_ID:-}
+      FIREBASE_WEB_APP_ID: ${FIREBASE_WEB_APP_ID:-}
+      FIREBASE_WEB_AUTH_DOMAIN: ${FIREBASE_WEB_AUTH_DOMAIN:-}
     depends_on:
       api:
         condition: service_healthy

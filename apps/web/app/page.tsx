@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { io, type Socket } from "socket.io-client";
-import type { ConversationPage, ConversationSummary, MessageDeletedEvent, MessagePage, MessageSyncPage, PublicMessage, PublicUser } from "@messaging/contracts";
+import type { ConversationPage, ConversationSummary, GoogleSignupGrantResponse, MessageDeletedEvent, MessagePage, MessageSyncPage, PublicMessage, PublicUser } from "@messaging/contracts";
 import { ChatDialog } from "./chat-dialog";
 import { ChatSettings, type ProfileFields } from "./chat-settings";
 import { CallHistory } from "./call-history";
@@ -12,6 +12,7 @@ import { RecoveryDialog } from "./account-security";
 import { CallPanel, useDirectCall } from "./direct-call";
 import { mergeMessages } from "../lib/message-history";
 import { api } from "../lib/client-api";
+import type { FirebaseWebConfig } from "../lib/firebase-google";
 import { Avatar, Icon } from "./ui";
 
 const noMessages: PublicMessage[] = [];
@@ -46,27 +47,87 @@ function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user: Publi
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"password" | "google" | "signup" | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [recovered, setRecovered] = useState(false);
+  const [googlePopup, setGooglePopup] = useState<(() => Promise<string>) | null>(null);
+  const [googleSignup, setGoogleSignup] = useState<GoogleSignupGrantResponse | null>(null);
+  const signupUsername = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      const response = await fetch("/api/session/google", { cache: "no-store", signal: controller.signal });
+      const config = response.ok ? await response.json() as FirebaseWebConfig | null : null;
+      if (!config) return;
+      const { createGooglePopup } = await import("../lib/firebase-google");
+      if (controller.signal.aborted) return;
+      const popup = createGooglePopup(config);
+      setGooglePopup(() => popup);
+    })().catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (googleSignup) signupUsername.current?.focus();
+  }, [googleSignup]);
+
+  async function continueWithGoogle() {
+    if (busy || !googlePopup) return;
+    setError("");
+    setBusy("google");
+    try {
+      const idToken = await googlePopup();
+      const response = await fetch("/api/session/google", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "continue", idToken }),
+      });
+      if (response.status === 202) {
+        setGoogleSignup(await response.json() as GoogleSignupGrantResponse);
+        setUsername("");
+        setDisplayName("");
+        setPassword("");
+        setRecovered(false);
+      } else {
+        const payload = await response.json() as PublicUser & { error?: string };
+        if (!response.ok) throw new Error(payload.error ?? "service_unavailable");
+        onAuthenticated(payload);
+      }
+    } catch (caught) {
+      const code = caught instanceof Error && "code" in caught && typeof caught.code === "string"
+        ? caught.code : caught instanceof Error ? caught.message : "";
+      if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") {
+        setError(googleAuthError(code));
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setBusy(true);
+    if (busy) return;
+    setBusy(googleSignup ? "signup" : "password");
     setError("");
     try {
-      const response = await fetch("/api/session", {
+      const response = await fetch(googleSignup ? "/api/session/google" : "/api/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: mode, username, password, displayName }),
+        body: JSON.stringify(googleSignup
+          ? { action: "signup", signupGrant: googleSignup.signupGrant, username, displayName }
+          : { action: mode, username, password, displayName }),
       });
       const payload = await response.json() as PublicUser & { error?: string };
-      if (!response.ok) throw new Error(payload.error ?? "Could not sign in");
+      if (!response.ok) {
+        if (payload.error === "invalid_google_grant") setGoogleSignup(null);
+        throw new Error(payload.error ?? "service_unavailable");
+      }
       onAuthenticated(payload);
     } catch (caught) {
-      setError(caught instanceof Error ? authError(caught.message) : "Something went wrong. Try again.");
+      const code = caught instanceof Error ? caught.message : "";
+      setError(googleSignup ? googleAuthError(code) : authError(code));
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
@@ -78,23 +139,55 @@ function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user: Publi
     </section>
     <section className="auth-panel">
       <div className="auth-form-wrap">
-        <div className="auth-heading"><span className="mobile-auth-brand">Chatapp</span><h2>{mode === "login" ? "Sign in to Chatapp" : "Create your account"}</h2>{mode === "register" && <p>Choose a username your friends can find.</p>}</div>
+        <div className="auth-heading"><span className="mobile-auth-brand">Chatapp</span>
+          <h2>{googleSignup ? "Choose your username" : mode === "login" ? "Sign in to Chatapp" : "Create your account"}</h2>
+          {googleSignup ? <p>Use 3–32 letters, numbers, or underscores.</p>
+            : mode === "register" && <p>Choose a username your friends can find.</p>}
+        </div>
         {(recovered || notice) && <p className="dialog-feedback" role="status">{recovered ? "Password reset. Sign in with your new password, then generate new recovery codes in Settings." : notice}</p>}
-        <form className="auth-form" onSubmit={submit}>
-          {mode === "register" && <label>Display name<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} placeholder="What should we call you?" maxLength={100} /></label>}
-          <label>Username<input autoComplete="username" value={username} onChange={event => setUsername(event.target.value)} placeholder="your_username" minLength={3} maxLength={32} required /></label>
-          <label>Password<input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} placeholder={mode === "register" ? "At least 12 characters" : undefined} minLength={12} maxLength={128} required /></label>
+        <form className="auth-form" onSubmit={submit} aria-busy={busy === "password" || busy === "signup"}>
+          {mode === "register" && !googleSignup && <label>Display name<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} placeholder="What should we call you?" maxLength={100} /></label>}
+          <label>Username<input ref={signupUsername} autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={event => setUsername(event.target.value)} placeholder="your_username" minLength={3} maxLength={32} pattern={googleSignup ? "[a-zA-Z0-9_]{3,32}" : undefined} required /></label>
+          {googleSignup
+            ? <label>Display name (optional)<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={100} /></label>
+            : <label>Password<input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} placeholder={mode === "register" ? "At least 12 characters" : undefined} minLength={12} maxLength={128} required /></label>}
           {error && <p className="form-error" role="alert">{error}</p>}
-          <button className="primary-button auth-submit" disabled={busy}>{busy ? <span className="spinner" /> : null}{mode === "login" ? "Sign in" : "Create account"}</button>
+          <button className="primary-button auth-submit" disabled={!!busy}>
+            {busy && busy !== "google" && <span className="spinner" aria-hidden="true" />}
+            {mode === "login" && !googleSignup ? "Sign in" : "Create account"}
+          </button>
         </form>
-        {mode === "login" && <p className="auth-switch"><button type="button" onClick={() => setRecovering(true)}>Forgot password?</button></p>}
-        <p className="auth-switch">{mode === "login" ? "New around here?" : "Already have an account?"} <button type="button" onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>{mode === "login" ? "Create an account" : "Sign in"}</button></p>
+        {googleSignup ? <p className="auth-switch"><button type="button" disabled={!!busy} onClick={() => {
+          setGoogleSignup(null); setMode("login"); setError("");
+        }}>Back to sign in</button></p> : <>
+          {googlePopup && <button type="button" className="auth-google" disabled={!!busy}
+            aria-busy={busy === "google"} onClick={continueWithGoogle}>
+            <img src="/google-g.png" width={20} height={20} alt="" />
+            {busy === "google" ? "Connecting to Google…" : "Continue with Google"}
+          </button>}
+          {mode === "login" && <p className="auth-switch"><button type="button" disabled={!!busy} onClick={() => setRecovering(true)}>Forgot password?</button></p>}
+          <p className="auth-switch">{mode === "login" ? "New around here?" : "Already have an account?"} <button type="button" disabled={!!busy} onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>{mode === "login" ? "Create an account" : "Sign in"}</button></p>
+        </>}
       </div>
     </section>
     {recovering && <RecoveryDialog initialUsername={username} onClose={() => setRecovering(false)} onRecovered={name => {
       setUsername(name); setPassword(""); setError(""); setRecovering(false); setRecovered(true);
     }} />}
   </main>;
+}
+
+function googleAuthError(code: string) {
+  const messages: Record<string, string> = {
+    invalid_google_proof: "Continue with Google again to get a fresh sign-in.",
+    invalid_google_grant: "Your signup expired. Continue with Google again.",
+    google_enrollment_unavailable: "Google signup is paused. Existing Chatapp accounts can still sign in.",
+    account_changed_retry: "Your account changed. Continue with Google again.",
+    not_found: "Google sign-in is unavailable right now.",
+    "auth/popup-blocked": "Allow pop-ups for this site, then continue with Google again.",
+    "auth/network-request-failed": "Google couldn’t connect. Check your connection and try again.",
+    "auth/unauthorized-domain": "Google sign-in is unavailable on this web address.",
+  };
+  return messages[code] ?? authError(code);
 }
 
 function authError(code: string) {
@@ -105,6 +198,7 @@ function authError(code: string) {
     auth_temporarily_unavailable: "Sign-in is temporarily unavailable. Try again shortly.",
     invalid_username: "Use 3–32 letters, numbers, or underscores.",
     invalid_password: "Choose a password with at least 12 characters.",
+    invalid_display_name: "Enter a display name of up to 100 characters.",
     conversation_closed: "This chat is read-only because the other account was deleted.",
     conversation_access_denied: "You no longer have access to this conversation.",
     messaging_blocked: "Messaging is unavailable in this chat.",

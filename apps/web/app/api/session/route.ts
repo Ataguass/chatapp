@@ -1,37 +1,6 @@
 import { cookies } from "next/headers";
-import { backendUrl, clearSession, getAccessToken, saveSession } from "@/lib/server-auth";
+import { backendUrl, clearSession, getAccessToken, readSessionInput, saveSession, type SessionPayload } from "@/lib/server-auth";
 import { rejectForeignRequest } from "@/lib/request-origin";
-
-type SessionPayload = {
-  accessToken: string;
-  accessExpiresAt: string;
-  refreshToken: string;
-  refreshExpiresAt: string;
-};
-
-const maxLoginBytes = 16 * 1024;
-
-async function readCredentials(request: Request) {
-  const reader = request.body?.getReader();
-  if (!reader) return null;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-      size += chunk.value.byteLength;
-      if (size > maxLoginBytes) {
-        void reader.cancel().catch(() => undefined);
-        return null;
-      }
-      chunks.push(chunk.value);
-    }
-    return JSON.parse(Buffer.concat(chunks, size).toString("utf8")) as unknown;
-  } catch {
-    return null;
-  } finally {
-    reader.releaseLock();
-  }
-}
 
 async function currentUser(accessToken: string) {
   return fetch(backendUrl("/v1/auth/me"), {
@@ -77,7 +46,7 @@ export async function POST(request: Request) {
   if (request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
     return Response.json({ error: "invalid_request" }, { status: 415 });
   }
-  const input = await readCredentials(request);
+  const input = await readSessionInput(request);
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     return Response.json({ error: "invalid_request" }, { status: 400 });
   }
@@ -153,7 +122,7 @@ export async function DELETE(request: Request) {
   const token = await getAccessToken(jar);
   if (new URL(request.url).searchParams.get("account") === "1") {
     if (!token) return Response.json({ error: "unauthorized" }, { status: 401 });
-    const input = await readCredentials(request) as { username?: unknown; password?: unknown } | null;
+    const input = await readSessionInput(request) as { username?: unknown; password?: unknown } | null;
     if (typeof input?.username !== "string" || typeof input.password !== "string") {
       return Response.json({ error: "invalid_request" }, { status: 400 });
     }
