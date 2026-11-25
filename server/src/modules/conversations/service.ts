@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import type { ConversationPage, ConversationSummary, PublicUser } from "@messaging/contracts";
-import { HttpError } from "../auth/service.ts";
+import { HttpError, type AuthContext } from "../auth/service.ts";
+import { requireCurrentSession } from "../auth/account-lock.ts";
+import { lockDirectPair } from "./access-lock.ts";
 
 const defaultMaxGroupMembers = 100;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -171,37 +173,24 @@ export function createConversationService(db: PrismaClient, maxGroupMembers = de
       if (!other) throw new HttpError(404, "user_not_found");
       if (other.id === userId) throw new HttpError(400, "cannot_message_self");
 
-      const blocked = await db.userBlock.findFirst({
-        where: { OR: [
-          { blockerId: userId, blockedId: other.id },
-          { blockerId: other.id, blockedId: userId },
-        ] },
-        select: { blockerId: true },
-      });
-      if (blocked) throw new HttpError(403, "messaging_blocked");
+      return db.$transaction(async tx => {
+        const [userOneId, userTwoId] = [userId, other.id].sort();
+        await lockDirectPair(tx, userOneId, userTwoId, true);
+        const blocked = await tx.userBlock.findFirst({ where: { OR: [
+          { blockerId: userId, blockedId: other.id }, { blockerId: other.id, blockedId: userId },
+        ] }, select: { blockerId: true } });
+        if (blocked) throw new HttpError(403, "messaging_blocked");
 
-      const [userOneId, userTwoId] = [userId, other.id].sort();
-      const pair = { userOneId, userTwoId };
-      const include = { conversation: { include: conversationInclude } };
-      const existing = await db.directConversation.findUnique({ where: { userOneId_userTwoId: pair }, include });
-      if (existing) return { conversation: conversationView(existing.conversation), created: false };
-
-      try {
-        const conversation = await db.$transaction(tx => tx.conversation.create({
-          data: {
-            kind: "direct",
-            members: { create: [{ userId }, { userId: other.id }] },
-            direct: { create: pair },
-          },
+        const pair = { userOneId, userTwoId };
+        const existing = await tx.directConversation.findUnique({ where: { userOneId_userTwoId: pair },
+          include: { conversation: { include: conversationInclude } } });
+        if (existing) return { conversation: conversationView(existing.conversation), created: false };
+        const conversation = await tx.conversation.create({
+          data: { kind: "direct", members: { create: [{ userId }, { userId: other.id }] }, direct: { create: pair } },
           include: conversationInclude,
-        }));
+        });
         return { conversation: conversationView(conversation), created: true };
-      } catch (error) {
-        if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
-        const raced = await db.directConversation.findUnique({ where: { userOneId_userTwoId: pair }, include });
-        if (!raced) throw error;
-        return { conversation: conversationView(raced.conversation), created: false };
-      }
+      });
     },
 
     async createGroup(ownerId: string, rawTitle: string, rawMemberIds: string[]) {
@@ -287,11 +276,12 @@ export function createConversationService(db: PrismaClient, maxGroupMembers = de
       });
     },
 
-    async removeMember(conversationId: string, actorId: string, targetId: string) {
+    async removeMember(conversationId: string, actorId: string, targetId: string, context?: AuthContext) {
       await requireGroupAdmin(db, conversationId, actorId);
       if (!uuidPattern.test(targetId)) throw new HttpError(400, "invalid_user_id");
       if (targetId === actorId) throw new HttpError(400, "use_group_leave");
       return serializable(db, async tx => {
+        if (context) await requireCurrentSession(tx, context);
         const actor = await tx.conversationMember.findFirst({
           where: { conversationId, userId: actorId, leftAt: null }, select: { role: true },
         });
@@ -301,10 +291,8 @@ export function createConversationService(db: PrismaClient, maxGroupMembers = de
         if (target.role === "owner" || (actor.role === "admin" && target.role === "admin")) {
           throw new HttpError(403, "group_role_restricted");
         }
-        await tx.conversationMember.update({
-          where: { conversationId_userId: { conversationId, userId: targetId } },
-          data: { leftAt: new Date() },
-        });
+        await tx.$executeRaw`UPDATE conversation_members SET left_at = GREATEST(joined_at, clock_timestamp())
+          WHERE conversation_id = ${conversationId}::uuid AND user_id = ${targetId}::uuid`;
         return { conversationId, userId: targetId, role: target.role };
       });
     },
@@ -339,8 +327,9 @@ export function createConversationService(db: PrismaClient, maxGroupMembers = de
       });
     },
 
-    async leaveGroup(conversationId: string, userId: string) {
+    async leaveGroup(conversationId: string, userId: string, context?: AuthContext) {
       return serializable(db, async tx => {
+        if (context) await requireCurrentSession(tx, context);
         const member = await tx.conversationMember.findFirst({
           where: { conversationId, userId, leftAt: null },
           include: { conversation: { select: { kind: true } } },
@@ -348,9 +337,8 @@ export function createConversationService(db: PrismaClient, maxGroupMembers = de
         if (!member) throw new HttpError(403, "conversation_access_denied");
         if (member.conversation.kind !== "group") throw new HttpError(400, "not_a_group");
         if (member.role === "owner") throw new HttpError(409, "owner_must_transfer_ownership");
-        await tx.conversationMember.update({
-          where: { conversationId_userId: { conversationId, userId } }, data: { leftAt: new Date() },
-        });
+        await tx.$executeRaw`UPDATE conversation_members SET left_at = GREATEST(joined_at, clock_timestamp())
+          WHERE conversation_id = ${conversationId}::uuid AND user_id = ${userId}::uuid`;
         return { conversationId, userId, role: member.role };
       });
     },

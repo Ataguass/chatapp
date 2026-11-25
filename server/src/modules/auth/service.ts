@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import type { DevicePlatform, PublicUser, AuthSessionResponse } from "@messaging/contracts";
 import { hashPassword, needsPasswordUpgrade, verifyPassword } from "./passwords.ts";
-import { lockActiveAccount, markAccountChanged } from "./account-lock.ts";
+import { lockActiveAccount, markAccountChanged, requireCurrentSession } from "./account-lock.ts";
 
 const ACCESS_LIFETIME_MS = 15 * 60 * 1000;
 const REFRESH_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
@@ -29,6 +29,8 @@ export type AuthContext = {
   sessionId: string;
   deviceId: string;
   user: PublicUser;
+  accessTokenHash: string;
+  accessExpiresAt: number;
 };
 
 export function createToken() {
@@ -217,15 +219,21 @@ export function createAuthService(db: PrismaClient) {
     },
 
     async authenticate(accessToken: string): Promise<AuthContext> {
+      const accessTokenHash = tokenDigest(accessToken);
       const session = await db.userSession.findUnique({
-        where: { accessTokenHash: tokenDigest(accessToken) },
+        where: { accessTokenHash },
         include: { device: { include: { user: true } } },
       });
       const now = new Date();
       if (!session || session.revokedAt || session.accessExpiresAt <= now || session.expiresAt <= now || session.device.user.deletedAt) {
         throw new HttpError(401, "unauthorized");
       }
-      return { sessionId: session.id, deviceId: session.deviceId, user: publicUser(session.device.user) };
+      return { sessionId: session.id, deviceId: session.deviceId, user: publicUser(session.device.user),
+        accessTokenHash, accessExpiresAt: Math.min(session.accessExpiresAt.getTime(), session.expiresAt.getTime()) };
+    },
+
+    async checkSession(context: AuthContext) {
+      await db.$transaction(tx => requireCurrentSession(tx, context));
     },
 
     async logout(context: AuthContext) {

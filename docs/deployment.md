@@ -15,13 +15,12 @@ if [[ -f secrets/google-auth.compose.yml ]]; then
 fi
 ```
 
-For a beta release:
+Follow the Phase 1 procedure below for a fresh install or an existing-volume upgrade. Use the beta `compose` array when building and starting `web`.
 
 ```bash
 "${compose[@]}" config --quiet
-"${compose[@]}" build api web
-"${compose[@]}" up -d --wait postgres redis
-"${compose[@]}" run --rm --no-deps api pnpm db:deploy
+"${compose[@]}" build api migrate web
+# Complete the role, media and migration steps below before starting these services.
 "${compose[@]}" up -d --no-build --wait api web
 curl -fsS http://127.0.0.1:4080/health/ready
 curl -fsS http://127.0.0.1:4300/ -o /dev/null
@@ -33,7 +32,7 @@ Before activating the beta, back up the existing Caddy configuration and validat
 
 ### Optional backend services
 
-The private beta can run on PostgreSQL and Redis with the optional services disabled. Enable Firebase message notifications by mounting the service-account JSON read-only in the API and setting `FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_FILE` to the project and the path inside the container. The worker runs with the API and PostgreSQL retains pending notifications during restarts.
+Keep `FCM_DELIVERY_ENABLED=false` for Phase 1. After live provider verification and separate approval, mount a dedicated sender credential read-only, set `FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_FILE`, and explicitly enable delivery. PostgreSQL retains eligible pending notifications during restarts when delivery is enabled.
 
 For a configured Coturn deployment, mount the shared secret as a separate read-only file and set `CALL_TURN_SECRET_FILE` to its in-container path. Set `CALL_ICE_URLS` to the reachable TURN and optional STUN URLs. The API issues short-lived credentials, and the clients obtain them from `/v1/calls/ice`. Validate a relay-only call between separate networks before relying on it. The existing private beta proxy continues to handle HTTPS and Socket.IO.
 
@@ -41,7 +40,7 @@ Set `SYSTEM_ADMIN_USER_IDS` only for accounts entrusted with reports and upload 
 
 ### Google authentication rollout
 
-Take a private beta backup and apply the checked-in migrations with `pnpm db:deploy` before starting the new API. Verify `pnpm db:drift`, password sign-in and an existing Chatapp session on the migrated release. The default `GOOGLE_AUTH_MODE=disabled` starts the API without a Firebase Auth credential.
+Take a private beta backup and apply migrations with the maintenance service described below. Verify schema drift, password sign-in, and an already-issued Chatapp session on the migrated release. The default `GOOGLE_AUTH_MODE=disabled` starts the API without a Firebase Auth credential.
 
 For the private beta, use the standard Google sign-in provider in Firebase Authentication for `chatapp-ataguas` on the Spark plan. Set `CHAT_WEB_ORIGIN` to the exact HTTPS origin, such as `https://chat.example.com`, and add the app hostname to Firebase Authentication's Authorized domains when configuring the browser client. [Firebase Google sign-in](https://firebase.google.com/docs/auth/web/google-signin)
 
@@ -95,26 +94,40 @@ bash infrastructure/scripts/restore-chatapp.sh "$restore_project" /absolute/path
 
 Use a new restore project on each drill. Check the restored schema, sample messages and attachment bytes before treating the archive as recoverable. The restoration procedure does not overwrite the active database or media volume.
 
-## Compose deployment
+## Phase 1 Compose installation and upgrade
 
 The Compose project is isolated from the existing `n8n` and `rideflow` projects. It starts its own PostgreSQL database and Redis cache; it does not attach to, migrate, or publish either existing service. PostgreSQL and Redis have no host port bindings. The API is bound only to `127.0.0.1:4080`, following the existing Caddy container's host-network proxy pattern.
 
-The current VPS inventory showed 2 CPU cores, 11 GiB RAM and 7.9 GiB free disk, with Caddy already using ports 80/443 and other applications using 5432/6379. The Compose services have conservative CPU and memory limits to fit this host. Check free disk before building: the root filesystem was already 83% full. Do not remove Docker images, volumes or containers to make room without identifying their owners and confirming backups.
+Refresh the Oracle inventory before an approved deployment. The recorded host had 2 vCPU, 11 GiB of RAM and 7.9 GiB of free disk. Build and retain the release images off-host where possible. Confirm space for the new images, the database index build, and a separate backup. Use the existing Chatapp project name and named volumes. Keep one API replica, preserve the Caddy site, and check n8n and Hermes health before and after the maintenance window.
 
-From the repository root on the VPS:
+Use the same Compose project throughout. For the beta, set `project=chatapp-beta` and use the beta Compose array above. On a fresh install, generate all secrets with `bash infrastructure/scripts/create-compose-secrets.sh`. For an upgrade, take a verified backup using the currently deployed release first. Stop its API and web, retain its images and credentials in that release directory, and carry the existing private `secrets/` files into the new release. Run `bash infrastructure/scripts/create-compose-secrets.sh --upgrade` once in the new release to add the runtime and migration credentials. The old bootstrap password and Redis credentials continue to work with their volumes.
+
+The API and migration image use UID/GID `1000:1000`. On Linux, ensure `runtime_database_url`, `redis_url`, `migration_database_url`, and any mounted provider or TURN credential are readable by that UID, with private file permissions. Compose file secrets are bind mounts. For an installation whose release operator already has UID 1000, owner-readable files are sufficient. Keep the bootstrap database password with the original Compose setup. The API service mounts only the runtime database credential. The one-shot migration service mounts only its migration database credential.
 
 ```bash
-bash infrastructure/scripts/create-compose-secrets.sh
-docker compose build api
-docker compose up -d postgres redis
-docker compose run --rm --no-deps api pnpm db:deploy
-docker compose up -d api
-docker compose ps
+project=chatapp-backend
+compose=(docker compose -p "$project" -f docker-compose.yml)
+"${compose[@]}" config --quiet
+"${compose[@]}" build api migrate
+"${compose[@]}" up -d --wait postgres redis
+
+# Existing volumes only. Use the locally built or loaded Phase 1 API image.
+# bash infrastructure/scripts/prepare-chatapp-media.sh "$project" "$project-api"
+bash infrastructure/scripts/configure-chatapp-database.sh "$project"
+"${compose[@]}" run --rm --no-deps migrate
+bash infrastructure/scripts/configure-chatapp-database.sh "$project"
+"${compose[@]}" run --rm --no-deps migrate node scripts/prisma.ts diff
+"${compose[@]}" up -d --no-build --wait api
+curl -fsS http://127.0.0.1:4080/health/ready
 ```
 
-The secret setup script creates random 256-bit passwords and connection URL files under the ignored `secrets/` directory, with owner-only permissions. Back up these files securely: the database URL and Redis URL are needed to reconnect to the stored data. Never commit or share them. The API image currently includes the workspace toolchain so the same image can run checked-in Prisma migrations; the server process itself starts the compiled API.
+The pre-migration role step transfers ownership of legacy Chatapp schema objects. The post-migration step reapplies the application grants, including read-only access to the Prisma migration ledger. Readiness requires the migrations bundled with the binary and rejects a privileged runtime role in production. Check password sign-in, a pre-upgrade session, an old message ID and position, a private attachment, and Socket.IO delivery using two eligible test accounts before opening traffic. The upload defaults are four simultaneous uploads, 512 MiB per account across attachments and stories, and a 1 GiB disk reserve. Older media stays readable when an account exceeds its quota.
 
-For local development, copy the secret script output into the same checkout and use the same Compose commands. The API health check stays unhealthy until both baseline migrations have been applied.
+### Rollback
+
+Keep the previous Google-compatible release and its original configuration available. Stop the candidate API and web. Restart the previous release against the existing database and volume using its preserved Compose files and credentials. The Phase 1 index is additive and can remain during a code rollback. The old bootstrap role still exists for this emergency path. Use a build that supports existing Google-linked accounts if any were enrolled. Keep only one API running against the volume. Recheck existing sessions, private media, and n8n and Hermes health before reopening traffic.
+
+For database or filesystem recovery, restore into a fresh project using the backup procedure above. Run the Phase 1 migration and grants steps if the archive came from an older release. The active project stays intact until the restored database and media pass continuity checks. A backup restore returns data to its snapshot time, so review writes after the snapshot before switching traffic.
 
 ## Existing Caddy integration
 

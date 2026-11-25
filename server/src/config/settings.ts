@@ -77,10 +77,12 @@ export function settings(env: Environment) {
     }
   }
   const mediaStoragePath = resolve(env.MEDIA_STORAGE_PATH ?? "data/media");
+  const fcmDelivery = env.FCM_DELIVERY_ENABLED ?? "false";
+  if (fcmDelivery !== "false" && fcmDelivery !== "true") throw new Error("Invalid FCM_DELIVERY_ENABLED");
   const fcmProjectId = env.FCM_PROJECT_ID?.trim() || undefined;
   const fcmServiceAccountPath = env.FCM_SERVICE_ACCOUNT_FILE?.trim();
   const fcmServiceAccountFile = fcmServiceAccountPath ? resolve(fcmServiceAccountPath) : undefined;
-  if (Boolean(fcmProjectId) !== Boolean(fcmServiceAccountFile) ||
+  if ((fcmDelivery === "true" && !fcmProjectId) || Boolean(fcmProjectId) !== Boolean(fcmServiceAccountFile) ||
       (fcmProjectId && !/^[a-z0-9][a-z0-9-]{4,62}[a-z0-9]$/.test(fcmProjectId))) {
     throw new Error("Invalid Firebase Cloud Messaging configuration");
   }
@@ -90,14 +92,21 @@ export function settings(env: Environment) {
     deadline: integer(env, "HEALTH_TIMEOUT_MS", 1500, 50, 10000),
     maxGroupMembers: integer(env, "MAX_GROUP_MEMBERS", 100, 2, 500),
     mediaStoragePath,
+    mediaCapacity: {
+      concurrent: integer(env, "MEDIA_MAX_CONCURRENT_UPLOADS", 4, 1, 64),
+      quotaBytes: integer(env, "MEDIA_USER_QUOTA_BYTES", 512 * 1024 * 1024, 1024, 1024 ** 4),
+      reserveBytes: integer(env, "MEDIA_MIN_FREE_BYTES", 1024 ** 3, 0, 1024 ** 4),
+    },
     mediaLimits: {
       image: integer(env, "MEDIA_IMAGE_MAX_BYTES", 10 * 1024 * 1024, 1024, 100 * 1024 * 1024),
       video: integer(env, "MEDIA_VIDEO_MAX_BYTES", 50 * 1024 * 1024, 1024, 500 * 1024 * 1024),
       audio: integer(env, "MEDIA_AUDIO_MAX_BYTES", 20 * 1024 * 1024, 1024, 200 * 1024 * 1024),
       document: integer(env, "MEDIA_DOCUMENT_MAX_BYTES", 25 * 1024 * 1024, 1024, 100 * 1024 * 1024),
     },
+    fcmDeliveryEnabled: fcmDelivery === "true",
     fcmProjectId,
     fcmServiceAccountFile,
+    enforceRuntimeRole: env.NODE_ENV === "production",
     googleAuth: googleAuthSettings(env, fcmServiceAccountFile),
     databaseUrl: readConnection(env, "DATABASE_URL"),
     redisUrl: readConnection(env, "REDIS_URL"),

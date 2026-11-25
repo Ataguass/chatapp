@@ -1,6 +1,6 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import type { PublicStory, StoryPrivacy } from "@messaging/contracts";
-import type { PrivateMedia, UploadBody } from "../../infrastructure/private-upload.ts";
+import type { PrivateMedia, StoredMedia, UploadBody } from "../../infrastructure/private-upload.ts";
 import { lockActiveAccount } from "../auth/account-lock.ts";
 import { HttpError } from "../auth/service.ts";
 
@@ -70,33 +70,35 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
         if (prior.expiresAt <= new Date()) throw new HttpError(409, "story_expired");
         return { story: view(prior), created: false };
       }
-      const file = upload ? await media.store(upload, ["image", "video"]) : undefined;
-      try {
-        const result = await db.$transaction(async tx => {
-          if (!await lockActiveAccount(tx, userId)) throw new HttpError(401, "unauthorized");
-          const same = await tx.story.findUnique({ where: key, include: storyInclude(userId) });
-          if (same) {
-            if (same.expiresAt <= new Date()) throw new HttpError(409, "story_expired");
-            return { story: view(same), created: false };
+      const publish = async (file?: StoredMedia) => {
+        try {
+          const result = await db.$transaction(async tx => {
+            if (!await lockActiveAccount(tx, userId)) throw new HttpError(401, "unauthorized");
+            const same = await tx.story.findUnique({ where: key, include: storyInclude(userId) });
+            if (same) {
+              if (same.expiresAt <= new Date()) throw new HttpError(409, "story_expired");
+              return { story: view(same), created: false };
+            }
+            const row = await tx.story.create({ data: {
+              userId, clientId, text: caption, kind: file ? file.category === "image" ? "image" : "video" : "text",
+              expiresAt: new Date(Date.now() + storyLifetimeMs),
+              storageKey: file?.storageKey, fileName: file?.fileName, contentType: file?.contentType,
+              sizeBytes: file?.sizeBytes, sha256: file?.sha256,
+            }, include: storyInclude(userId) });
+            return { story: view(row), created: true };
+          });
+          if (file && !result.created) await media.discard(file.storageKey);
+          return result;
+        } catch (error) {
+          if (file) {
+            const retained = await db.story.findUnique({ where: { storageKey: file.storageKey }, select: { id: true } })
+              .catch(() => undefined);
+            if (retained === null) await media.discard(file.storageKey);
           }
-          const row = await tx.story.create({ data: {
-            userId, clientId, text: caption, kind: file ? file.category === "image" ? "image" : "video" : "text",
-            expiresAt: new Date(Date.now() + storyLifetimeMs),
-            storageKey: file?.storageKey, fileName: file?.fileName, contentType: file?.contentType,
-            sizeBytes: file?.sizeBytes, sha256: file?.sha256,
-          }, include: storyInclude(userId) });
-          return { story: view(row), created: true };
-        });
-        if (file && !result.created) await media.discard(file.storageKey);
-        return result;
-      } catch (error) {
-        if (file) {
-          const retained = await db.story.findUnique({ where: { storageKey: file.storageKey }, select: { id: true } })
-            .catch(() => undefined);
-          if (retained === null) await media.discard(file.storageKey);
+          throw error;
         }
-        throw error;
-      }
+      };
+      return upload ? media.withUpload(userId, upload, publish, ["image", "video"]) : publish();
     },
 
     async feed(viewerId: string, cursor?: string) {

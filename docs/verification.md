@@ -1,4 +1,26 @@
-# Foundation verification
+# Backend verification
+
+## Phase 1 release hardening
+
+The implementation branch is `codex/chatapp-phase-1`, based on `24dc9cb2ff66e8ce7c2e27dd73d32892f0c81e24`. The Oracle branch and the original Google-auth branch were preserved. Checks used Docker Desktop on Linux amd64 with Node 24.22.3, PostgreSQL 16 and Redis 7.4. Provider tests used synthetic credentials and HTTP responses. The Compose rehearsal used disposable projects, volumes and fixture accounts.
+
+| Check | Verification |
+| --- | --- |
+| Automated tests | **103 passed, 0 failed.** `pnpm test` passed 44 tests and `pnpm test:integration` passed 59. This includes all 89 baseline tests. |
+| Production builds | API TypeScript compile and Prisma Client generation succeeded. The unchanged web Dockerfile also built successfully. Base and beta Compose configurations parsed. |
+| Fresh schema | Prisma validation passed and all 20 migrations applied. The fresh Compose database accepted writes through the restricted role and Prisma reported no drift. |
+| Populated upgrade | Upgraded the 19-migration `24dc9cb` database and an older root-owned media volume. Liveness/readiness changed from `200/503` to `200/200`. Account IDs, password sign-in, an already-issued access token, two message IDs and positions, and attachment bytes and digest survived. |
+| Database and container privileges | The API ran with UID/GID `1000:1000`. The runtime role was denied DDL and migration-ledger writes, had no table-truncation privilege, and could not assume the migration role. These checks passed on fresh, upgraded, and restored databases. |
+| Secrets and release scripts | The credential upgrade preserved all four old secret files byte for byte and created two separate database role files. Bash syntax and Git whitespace checks passed. |
+| Backup and restoration | The existing snapshot and restore flow recovered the populated upgraded database and private media in a fresh project. The restored API was ready and the same records, message positions, access token, and bytes verified. |
+| Authorization regressions | Integration tests use PostgreSQL lock barriers for group removal, joining and leaving rooms, blocking, revoked sessions, and expiry during a write. An authorized Socket.IO recipient still receives a message created through REST. |
+| Upload and provider regressions | Coverage includes concurrent, interrupted, oversize, quota and low-disk cases, stale-file reconciliation, sender OAuth refresh, permission and third-party credential errors, `429`, `5xx`, unregistered tokens, and notification expiry. |
+
+Run `pnpm test`, `pnpm test:integration`, `pnpm build`, `pnpm db:validate`, and `pnpm db:drift` in a disposable environment. Integration files run sequentially because they share a database. The concurrency cases still use simultaneous operations and explicit database barriers. The first parallel-file run returned an account-deletion `409`. A later run hit the existing Google expiry test's database-clock wait limit. The wait margin was increased without changing its expiry assertion.
+
+`FCM_DELIVERY_ENABLED` remains `false`. Oracle ARM64 and production verification, live Google and FCM credentials, push on real devices, broader rate limits, and shared-host capacity checks are separate release gates. See the [deployment and rollback procedure](deployment.md#phase-1-compose-installation-and-upgrade).
+
+## Foundation verification
 
 The source was exercised on Linux x86-64 with Node.js 22.18.0, pnpm 10.32.1, Prisma 6.19.3, PostgreSQL 16.15, Redis 7.4.7 and Caddy 2.10.2. The database and cache used disposable local credentials.
 

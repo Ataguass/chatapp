@@ -129,7 +129,7 @@ export function createConversationsRouter(
   });
 
   router.delete("/:conversationId/members/:userId", authenticated, async (req, res) => {
-    const result = await conversations.removeMember(req.params.conversationId, context(res).user.id, req.params.userId);
+    const result = await conversations.removeMember(req.params.conversationId, context(res).user.id, req.params.userId, context(res));
     publish?.memberRemoved?.({ conversationId: result.conversationId, userId: result.userId });
     res.json({ removed: true });
   });
@@ -157,7 +157,7 @@ export function createConversationsRouter(
   });
 
   router.post("/:conversationId/leave", authenticated, async (req, res) => {
-    const result = await conversations.leaveGroup(req.params.conversationId, context(res).user.id);
+    const result = await conversations.leaveGroup(req.params.conversationId, context(res).user.id, context(res));
     publish?.memberRemoved?.({ conversationId: result.conversationId, userId: result.userId });
     res.json({ left: true });
   });

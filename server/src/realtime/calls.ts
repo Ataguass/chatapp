@@ -39,6 +39,9 @@ function ack(callback: unknown, error?: string) {
 }
 
 export function createCallSignaling(io: Server, callPeer: (conversationId: string, userId: string) => Promise<string>,
+  authorize: (socket: Socket, conversationId: string, work: () => void) => Promise<void>,
+  isLive: (socket: Socket) => boolean,
+  deliver: (conversationId: string, sockets: Socket[], work: (socket: Socket) => void) => void,
   history?: CallHistory) {
   const activeCalls = new Map<string, ActiveCall>();
   const callsByUser = new Map<string, ActiveCall>();
@@ -66,36 +69,50 @@ export function createCallSignaling(io: Server, callPeer: (conversationId: strin
       try {
         const recipientId = await callPeer(conversationId, userId);
         const recipientRoom = `user:${recipientId}`;
-        const peers = await io.in(recipientRoom).fetchSockets();
+        const peers = [...(io.sockets.adapter.rooms.get(recipientRoom) ?? [])].flatMap(id => {
+          const peer = io.sockets.sockets.get(id);
+          return peer && isLive(peer) ? [peer] : [];
+        });
         if (!socket.connected) return;
         if (callsByUser.has(userId) || callsByUser.has(recipientId) || activeCalls.has(callId) ||
             startingUsers.has(userId) || startingUsers.has(recipientId)) return ack(callback, "call_busy");
         startingUsers.add(userId);
         startingUsers.add(recipientId);
+        let recorded = false;
         try {
           await history?.begin({ id: callId, conversationId, callerId: userId, recipientId, kind }, peers.length > 0);
-          if (history && peers.length) {
-            try { await callPeer(conversationId, userId); }
-            catch (error) { history.end(callId, "unavailable"); throw error; }
-          }
+          recorded = Boolean(history);
+          if (!peers.length) return ack(callback, "call_peer_offline");
+          await authorize(socket, conversationId, () => {
+            const available = peers.filter(isLive);
+            if (!available.length) {
+              history?.end(callId, "offline");
+              return ack(callback, "call_peer_offline");
+            }
+            const invitation: CallInvitation = { callId, conversationId, callerId: userId, kind };
+            const ringTimer = setTimeout(() => {
+              const call = activeCalls.get(callId);
+              if (call && !call.recipientSocket) end(call, "no_answer");
+            }, 45_000);
+            ringTimer.unref();
+            const call: ActiveCall = { ...invitation, callerSocket: socket.id, recipientId, ringTimer };
+            activeCalls.set(callId, call);
+            callsByUser.set(userId, call);
+            callsByUser.set(recipientId, call);
+            deliver(conversationId, available, peer => {
+              if (activeCalls.get(callId) === call && !call.recipientSocket) peer.emit("call:incoming", invitation);
+            });
+            ack(callback);
+          });
+        } catch (error) {
+          const active = activeCalls.get(callId);
+          if (active) end(active, "unavailable");
+          else if (recorded) history?.end(callId, "unavailable");
+          throw error;
         } finally {
           startingUsers.delete(userId);
           startingUsers.delete(recipientId);
         }
-        if (!peers.length) return ack(callback, "call_peer_offline");
-        if (!socket.connected) { history?.end(callId, "disconnected"); return; }
-        const invitation: CallInvitation = { callId, conversationId, callerId: userId, kind };
-        const ringTimer = setTimeout(() => {
-          const call = activeCalls.get(callId);
-          if (call && !call.recipientSocket) end(call, "no_answer");
-        }, 45_000);
-        ringTimer.unref();
-        const call = { ...invitation, callerSocket: socket.id, recipientId, ringTimer };
-        activeCalls.set(callId, call);
-        callsByUser.set(userId, call);
-        callsByUser.set(recipientId, call);
-        io.to(recipientRoom).emit("call:incoming", invitation);
-        ack(callback);
       } catch (error) { ack(callback, error instanceof HttpError ? error.code : "call_failed"); }
     });
 
@@ -109,19 +126,27 @@ export function createCallSignaling(io: Server, callPeer: (conversationId: strin
         await callPeer(call.conversationId, userId);
         if (!socket.connected || activeCalls.get(call.callId) !== call) return ack(callback, "call_unavailable");
         await history?.accept(call.callId);
+        await authorize(socket, call.conversationId, () => {
+          if (activeCalls.get(call.callId) !== call) return ack(callback, "call_unavailable");
+          const caller = io.sockets.sockets.get(call.callerSocket);
+          if (!caller || !isLive(caller)) {
+            end(call, "disconnected");
+            return ack(callback, "call_unavailable");
+          }
+          call.recipientSocket = socket.id;
+          clearTimeout(call.ringTimer);
+          deliver(call.conversationId, [caller], peer => {
+            if (activeCalls.get(call.callId) === call) peer.emit("call:accepted", { callId: call.callId });
+          });
+          socket.to(`user:${userId}`).emit("call:ended", { callId: call.callId, reason: "answered_elsewhere" });
+          ack(callback);
+        });
       } catch {
         end(call, "unavailable");
         return ack(callback, "call_unavailable");
       } finally {
         call.accepting = false;
       }
-      if (activeCalls.get(call.callId) !== call) return ack(callback, "call_unavailable");
-      if (!socket.connected) { end(call, "disconnected"); return; }
-      call.recipientSocket = socket.id;
-      clearTimeout(call.ringTimer);
-      io.to(call.callerSocket).emit("call:accepted", { callId: call.callId });
-      socket.to(`user:${userId}`).emit("call:ended", { callId: call.callId, reason: "answered_elsewhere" });
-      ack(callback);
     });
 
     socket.on("call:signal", (payload: unknown) => {
@@ -132,7 +157,13 @@ export function createCallSignaling(io: Server, callPeer: (conversationId: strin
       if (!caller && socket.id !== call.recipientSocket) return;
       const data = signalFrom(signal);
       if (!data || ("description" in data && data.description.type !== (caller ? "offer" : "answer"))) return;
-      io.to(caller ? call.recipientSocket : call.callerSocket).emit("call:signal", { callId, signal: data });
+      const destination = caller ? call.recipientSocket : call.callerSocket;
+      void authorize(socket, call.conversationId, () => {
+        const peer = io.sockets.sockets.get(destination);
+        if (peer) deliver(call.conversationId, [peer], recipient => {
+          if (activeCalls.get(call.callId) === call) recipient.emit("call:signal", { callId, signal: data });
+        });
+      }).catch(() => end(call, "unavailable"));
     });
 
     socket.on("call:end", (payload: unknown) => {

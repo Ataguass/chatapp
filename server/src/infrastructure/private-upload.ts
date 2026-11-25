@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, rename, stat, unlink } from "node:fs/promises";
+import { mkdir, rename, stat, statfs, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -67,8 +67,34 @@ export function mediaDefaults(limits: MediaLimits): MediaRule[] {
   }));
 }
 
+export type UploadCapacity = {
+  concurrent: number;
+  quotaBytes: number;
+  reserveBytes: number;
+  usageBytes: (userId: string) => Promise<bigint>;
+  availableBytes?: (storagePath: string) => Promise<bigint>;
+};
+
+export type StoredMedia = {
+  storageKey: string; fileName: string; contentType: string; category: MediaCategory; sizeBytes: bigint; sha256: string;
+};
+
+async function availableBytes(path: string) {
+  const space = await statfs(path, { bigint: true });
+  return space.bavail * space.bsize;
+}
+
 export function createPrivateMedia(storagePath: string, limits: MediaLimits,
-  overrides?: () => Promise<MediaRule[]>) {
+  overrides?: () => Promise<MediaRule[]>, capacity?: UploadCapacity) {
+  // These reservations cover the stream and its metadata commit on the single API instance.
+  const pending = new Set<string>();
+  const byUser = new Map<string, bigint>();
+  let reserved = 0n;
+  async function checkDisk(bytes: bigint) {
+    if (capacity && await (capacity.availableBytes ?? availableBytes)(storagePath) < BigInt(capacity.reserveBytes) + bytes) {
+      throw new HttpError(507, "media_storage_unavailable");
+    }
+  }
   const defaults = mediaDefaults(limits);
   async function policies() {
     const rules = await overrides?.() ?? [];
@@ -83,7 +109,10 @@ export function createPrivateMedia(storagePath: string, limits: MediaLimits,
   return {
     policies,
 
-    async store(input: UploadBody, allowedCategories?: readonly MediaCategory[]) {
+    isPending: (storageKey: string) => pending.has(storageKey),
+
+    async withUpload<T>(userId: string, input: UploadBody, commit: (file: StoredMedia) => Promise<T>,
+      allowedCategories?: readonly MediaCategory[]) {
       if (input.contentEncoding && input.contentEncoding.toLowerCase() !== "identity") {
         throw new HttpError(415, "unsupported_content_encoding");
       }
@@ -100,31 +129,58 @@ export function createPrivateMedia(storagePath: string, limits: MediaLimits,
         if (Number(input.contentLength) > maxBytes) throw new HttpError(413, "attachment_too_large");
       }
 
-      await mkdir(storagePath, { recursive: true, mode: 0o700 });
+      const declared = input.contentLength === undefined ? undefined : Number(input.contentLength);
+      const budget = BigInt(declared ?? maxBytes);
+      if (capacity && pending.size >= capacity.concurrent) throw new HttpError(429, "media_upload_busy");
       const storageKey = randomUUID();
+      pending.add(storageKey);
+      reserved += budget;
+      byUser.set(userId, (byUser.get(userId) ?? 0n) + budget);
       const partialPath = join(storagePath, `.${storageKey}.part`);
       let sizeBytes = 0;
       let prefix = Buffer.alloc(0);
       const digest = createHash("sha256");
+      let nextDiskCheck = 1024 * 1024;
       const meter = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           sizeBytes += chunk.length;
           if (sizeBytes > maxBytes) return callback(new HttpError(413, "attachment_too_large"));
+          if (declared !== undefined && sizeBytes > declared) return callback(new HttpError(400, "invalid_content_length"));
           if (prefix.length < 32) prefix = Buffer.concat([prefix, chunk.subarray(0, 32 - prefix.length)]);
           digest.update(chunk);
-          callback(null, chunk);
+          if (capacity && sizeBytes >= nextDiskCheck) {
+            nextDiskCheck = sizeBytes + 1024 * 1024;
+            void checkDisk(BigInt(chunk.length)).then(() => callback(null, chunk), callback);
+          } else callback(null, chunk);
         },
       });
       try {
+        await mkdir(storagePath, { recursive: true, mode: 0o700 });
+        if (capacity) {
+          const used = await capacity.usageBytes(userId);
+          if (used + (byUser.get(userId) ?? budget) > BigInt(capacity.quotaBytes)) {
+            throw new HttpError(413, "media_quota_exceeded");
+          }
+          await checkDisk(reserved);
+        }
         await pipeline(input.body.iterator({ destroyOnReturn: false }), meter,
           createWriteStream(partialPath, { flags: "wx", mode: 0o600 }));
+        if (declared !== undefined && sizeBytes !== declared) throw new HttpError(400, "invalid_content_length");
         if (!sizeBytes) throw new HttpError(400, "empty_attachment");
         if (!validSignature(prefix, contentType)) throw new HttpError(415, "media_signature_mismatch");
+        await checkDisk(0n);
         await rename(partialPath, join(storagePath, storageKey));
-        return { storageKey, fileName, contentType, category, sizeBytes: BigInt(sizeBytes), sha256: digest.digest("hex") };
+        return await commit({ storageKey, fileName, contentType, category, sizeBytes: BigInt(sizeBytes), sha256: digest.digest("hex") });
       } catch (error) {
         await removeFile(partialPath);
+        if ((error as NodeJS.ErrnoException)?.code === "ENOSPC") throw new HttpError(507, "media_storage_unavailable");
         throw error;
+      } finally {
+        pending.delete(storageKey);
+        reserved -= budget;
+        const remaining = (byUser.get(userId) ?? budget) - budget;
+        if (remaining === 0n) byUser.delete(userId);
+        else byUser.set(userId, remaining);
       }
     },
 

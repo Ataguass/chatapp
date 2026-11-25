@@ -85,13 +85,13 @@ export function createUsersRouter(auth: AuthService, users: UserService,
   router.post("/:id/block", authenticated, async (req, res) => {
     const viewer = context(res).user.id;
     const target = uuid(req.params.id).toLowerCase();
-    const direct = await users.block(viewer, target);
+    const direct = await users.block(viewer, target, context(res));
     if (direct) publishBlock?.(viewer, target, direct.conversationId);
     res.status(204).end();
   });
 
   router.delete("/:id/block", authenticated, async (req, res) => {
-    await users.unblock(context(res).user.id, uuid(req.params.id));
+    await users.unblock(context(res).user.id, uuid(req.params.id), context(res));
     res.status(204).end();
   });
 

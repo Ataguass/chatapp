@@ -8,7 +8,9 @@ import type {
   MessageSyncPage,
   PublicMessage,
 } from "@messaging/contracts";
-import { HttpError } from "../auth/service.ts";
+import { HttpError, type AuthContext } from "../auth/service.ts";
+import { requireCurrentSession } from "../auth/account-lock.ts";
+import { lockDirectPair } from "../conversations/access-lock.ts";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const maxMessageLength = 4000;
@@ -79,6 +81,16 @@ function messageView(message: {
   };
 }
 
+type DirectPair = { userOneId: string; userTwoId: string };
+
+async function lockConversationAccess(tx: Prisma.TransactionClient, conversationId: string) {
+  if (!uuidPattern.test(conversationId)) throw new HttpError(400, "invalid_conversation_id");
+  const direct = await tx.directConversation.findUnique({ where: { conversationId },
+    select: { userOneId: true, userTwoId: true } });
+  if (direct) await lockDirectPair(tx, direct.userOneId, direct.userTwoId);
+  return direct;
+}
+
 async function assertCanAccess(db: Prisma.TransactionClient, conversationId: string, userId: string) {
   if (!uuidPattern.test(conversationId)) throw new HttpError(400, "invalid_conversation_id");
   const membership = await db.conversationMember.findFirst({
@@ -87,22 +99,19 @@ async function assertCanAccess(db: Prisma.TransactionClient, conversationId: str
   });
   if (!membership) throw new HttpError(403, "conversation_access_denied");
 
-  if (membership.conversation.kind === "direct" && membership.conversation.direct) {
-    const direct = membership.conversation.direct;
-    const otherUserId = direct.userOneId === userId ? direct.userTwoId : direct.userOneId;
-    const blocked = await db.userBlock.findFirst({
-      where: { OR: [
-        { blockerId: userId, blockedId: otherUserId },
-        { blockerId: otherUserId, blockedId: userId },
-      ] },
-      select: { blockerId: true },
-    });
-    if (blocked) throw new HttpError(403, "messaging_blocked");
-  }
+  if (membership.conversation.direct) await assertNotBlocked(db, membership.conversation.direct, userId);
   return membership;
 }
 
-async function activeDirectPeer(db: Prisma.TransactionClient, direct: { userOneId: string; userTwoId: string }, userId: string) {
+async function assertNotBlocked(db: Prisma.TransactionClient, direct: DirectPair, userId: string) {
+  const otherUserId = direct.userOneId === userId ? direct.userTwoId : direct.userOneId;
+  const blocked = await db.userBlock.findFirst({ where: { OR: [
+    { blockerId: userId, blockedId: otherUserId }, { blockerId: otherUserId, blockedId: userId },
+  ] }, select: { blockerId: true } });
+  if (blocked) throw new HttpError(403, "messaging_blocked");
+}
+
+async function activeDirectPeer(db: Prisma.TransactionClient, direct: DirectPair, userId: string) {
   const peerId = direct.userOneId === userId ? direct.userTwoId : direct.userOneId;
   const peer = await db.user.findUnique({ where: { id: peerId, deletedAt: null }, select: { id: true } });
   if (!peer) throw new HttpError(403, "conversation_closed");
@@ -169,7 +178,25 @@ export function createMessageService(db: PrismaClient,
   type MessageInput = { clientMessageId: string; content: string; replyToMessageId?: string | null; forwarded?: boolean };
   type StoredAttachment = Pick<Prisma.AttachmentUncheckedCreateInput,
     "storageKey" | "fileName" | "contentType" | "category" | "sizeBytes" | "sha256">;
-  async function send(conversationId: string, senderId: string, input: MessageInput, file?: StoredAttachment) {
+  async function withAccess<T>(conversationId: string, userId: string, context: AuthContext | undefined,
+    work: (tx: Prisma.TransactionClient, direct: DirectPair | null) => Promise<T>, updateMember = false) {
+    return db.$transaction(async tx => {
+      if (context) {
+        if (context.user.id !== userId) throw new HttpError(401, "unauthorized");
+        await requireCurrentSession(tx, context);
+      }
+      const direct = await lockConversationAccess(tx, conversationId);
+      // UPDATE/DELETE on membership conflicts with this lock, including account deletion.
+      const member = await tx.$queryRaw<{ id: string }[]>`SELECT user_id AS id FROM conversation_members
+        WHERE conversation_id = ${conversationId}::uuid AND user_id = ${userId}::uuid AND left_at IS NULL ${updateMember ? Prisma.sql`FOR NO KEY UPDATE` : Prisma.sql`FOR SHARE`}`;
+      if (!member.length) throw new HttpError(403, "conversation_access_denied");
+      if (direct) await assertNotBlocked(tx, direct, userId);
+      if (context && context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
+      return work(tx, direct);
+    });
+  }
+
+  async function send(conversationId: string, senderId: string, input: MessageInput, file?: StoredAttachment, context?: AuthContext) {
     if (!uuidPattern.test(input.clientMessageId)) throw new HttpError(400, "invalid_client_message_id");
     if (file) {
       if ([...input.content].length > maxMessageLength) throw new HttpError(400, "invalid_message_content");
@@ -178,8 +205,8 @@ export function createMessageService(db: PrismaClient,
     if (replyToMessageId !== null && !uuidPattern.test(replyToMessageId)) throw new HttpError(400, "invalid_reply_target");
     const where = { conversationId_senderId_clientMessageId: { conversationId, senderId, clientMessageId: input.clientMessageId } };
     try {
-      return await db.$transaction(async tx => {
-        await assertCanSend(tx, conversationId, senderId);
+      return await withAccess(conversationId, senderId, context, async (tx, direct) => {
+        if (direct) await activeDirectPeer(tx, direct, senderId);
         const existing = await tx.message.findUnique({ where, include: messageInclude });
         if (existing) {
           const [message] = await visibleMessageViews(tx, conversationId, [existing], senderId);
@@ -201,17 +228,39 @@ export function createMessageService(db: PrismaClient,
       });
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
-      await assertCanSend(db, conversationId, senderId);
-      const message = await db.message.findUnique({ where, include: messageInclude });
-      if (!message) throw error;
-      const [visible] = await visibleMessageViews(db, conversationId, [message], senderId);
-      if (!visible) throw new HttpError(409, "message_hidden");
-      return { message: visible, created: false };
+      return withAccess(conversationId, senderId, context, async tx => {
+        const message = await tx.message.findUnique({ where, include: messageInclude });
+        if (!message) throw error;
+        const [visible] = await visibleMessageViews(tx, conversationId, [message], senderId);
+        if (!visible) throw new HttpError(409, "message_hidden");
+        return { message: visible, created: false };
+      });
     }
   }
 
   return {
     send,
+    withAccess,
+    async withRecipients(conversationId: string, sessions: string[], deliver: (allowed: Set<string>) => void) {
+      if (!sessions.length) return;
+      await db.$transaction(async tx => {
+        await lockConversationAccess(tx, conversationId);
+        const rows = await tx.$queryRaw<{ id: string }[]>`SELECT session.id
+          FROM user_sessions session JOIN conversation_members member ON member.user_id = session.user_id
+          LEFT JOIN direct_conversations direct ON direct.conversation_id = member.conversation_id
+          WHERE member.conversation_id = ${conversationId}::uuid AND member.left_at IS NULL
+            AND session.id IN (${Prisma.join(sessions.map(id => Prisma.sql`${id}::uuid`))})
+            AND session.revoked_at IS NULL AND session.expires_at > clock_timestamp()
+            AND session.access_expires_at > clock_timestamp()
+            AND (direct.conversation_id IS NULL OR NOT EXISTS (
+              SELECT 1 FROM user_blocks block WHERE
+                (block.blocker_id = direct.user_one_id AND block.blocked_id = direct.user_two_id) OR
+                (block.blocker_id = direct.user_two_id AND block.blocked_id = direct.user_one_id)
+            ))
+          ORDER BY member.user_id, session.id FOR SHARE OF member, session`;
+        deliver(new Set(rows.map(row => row.id)));
+      });
+    },
     async authorize(conversationId: string, userId: string) {
       await assertCanAccess(db, conversationId, userId);
     },
@@ -219,14 +268,12 @@ export function createMessageService(db: PrismaClient,
       await assertCanSend(db, conversationId, userId);
     },
 
-    async settings(conversationId: string, userId: string, pushMuted?: boolean) {
-      const membership = await assertCanAccess(db, conversationId, userId);
-      if (pushMuted === undefined) return { pushMuted: membership.pushMuted };
-      const updated = await db.conversationMember.updateMany({
-        where: { conversationId, userId, leftAt: null }, data: { pushMuted },
-      });
-      if (!updated.count) throw new HttpError(403, "conversation_access_denied");
-      return { pushMuted };
+    async settings(conversationId: string, userId: string, pushMuted?: boolean, context?: AuthContext) {
+      if (pushMuted === undefined) return { pushMuted: (await assertCanAccess(db, conversationId, userId)).pushMuted };
+      return withAccess(conversationId, userId, context, async tx => {
+        await tx.conversationMember.update({ where: { conversationId_userId: { conversationId, userId } }, data: { pushMuted } });
+        return { pushMuted };
+      }, true);
     },
 
     async callPeer(conversationId: string, userId: string) {
@@ -248,33 +295,34 @@ export function createMessageService(db: PrismaClient,
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     },
 
-    async history(conversationId: string, userId: string, before: string | undefined, rawLimit: string | undefined) {
-      await assertCanAccess(db, conversationId, userId);
+    async history(conversationId: string, userId: string, before: string | undefined, rawLimit: string | undefined, context?: AuthContext) {
       const limit = pageLimit(rawLimit);
 
-      let boundary: { position: bigint } | null = null;
-      if (before !== undefined) {
-        if (!uuidPattern.test(before)) throw new HttpError(400, "invalid_cursor");
-        boundary = await db.message.findFirst({
-          where: { id: before, conversationId },
-          select: { position: true },
-        });
-        if (!boundary) throw new HttpError(400, "invalid_cursor");
-      }
+      return withAccess(conversationId, userId, context, async tx => {
+        let boundary: { position: bigint } | null = null;
+        if (before !== undefined) {
+          if (!uuidPattern.test(before)) throw new HttpError(400, "invalid_cursor");
+          boundary = await tx.message.findFirst({
+            where: { id: before, conversationId },
+            select: { position: true },
+          });
+          if (!boundary) throw new HttpError(400, "invalid_cursor");
+        }
 
-      const where: Prisma.MessageWhereInput = { conversationId, deletions: { none: { userId } } };
-      if (boundary) where.position = { lt: boundary.position };
-      const rows = await db.message.findMany({
-        where,
-        include: messageInclude,
-        orderBy: { position: "desc" },
-        take: limit + 1,
+        const where: Prisma.MessageWhereInput = { conversationId, deletions: { none: { userId } } };
+        if (boundary) where.position = { lt: boundary.position };
+        const rows = await tx.message.findMany({
+          where,
+          include: messageInclude,
+          orderBy: { position: "desc" },
+          take: limit + 1,
+        });
+        const hasMore = rows.length > limit;
+        const page = rows.slice(0, limit);
+        const nextCursor = hasMore && page.length ? page[page.length - 1].id : null;
+        page.reverse();
+        return { messages: await visibleMessageViews(tx, conversationId, page, userId), nextCursor };
       });
-      const hasMore = rows.length > limit;
-      const page = rows.slice(0, limit);
-      const nextCursor = hasMore && page.length ? page[page.length - 1].id : null;
-      page.reverse();
-      return { messages: await visibleMessageViews(db, conversationId, page, userId), nextCursor };
     },
 
     async sync(conversationId: string, userId: string, after: string | undefined, rawLimit: string | undefined): Promise<MessageSyncPage> {
@@ -310,13 +358,12 @@ export function createMessageService(db: PrismaClient,
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     },
 
-    async hide(conversationId: string, userId: string, messageIds: string[]) {
+    async hide(conversationId: string, userId: string, messageIds: string[], context?: AuthContext) {
       if (!messageIds.length || messageIds.length > 100 || messageIds.some(id => !uuidPattern.test(id))) {
         throw new HttpError(400, "invalid_message_ids");
       }
       const ids = [...new Set(messageIds.map(id => id.toLowerCase()))].sort();
-      return db.$transaction(async tx => {
-        await assertCanAccess(tx, conversationId, userId);
+      return withAccess(conversationId, userId, context, async tx => {
         const locked = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM messages WHERE conversation_id = ${conversationId}::uuid
           AND id IN (${Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`))}) ORDER BY id FOR KEY SHARE`;
         if (locked.length !== ids.length) throw new HttpError(404, "message_not_found");
@@ -337,45 +384,45 @@ export function createMessageService(db: PrismaClient,
       });
     },
 
-    async edit(conversationId: string, userId: string, messageId: string, content: string) {
-      await assertCanAccess(db, conversationId, userId);
+    async edit(conversationId: string, userId: string, messageId: string, content: string, context?: AuthContext) {
       if (!uuidPattern.test(messageId)) throw new HttpError(400, "invalid_message_id");
       validateContent(content);
-      const current = await db.message.findFirst({
-        where: { id: messageId, conversationId }, include: { replyTo: { select: replySelect }, attachment: { select: {
-          id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
-        } } },
+      return withAccess(conversationId, userId, context, async tx => {
+        const current = await tx.message.findFirst({
+          where: { id: messageId, conversationId }, include: { replyTo: { select: replySelect }, attachment: { select: {
+            id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
+          } } },
+        });
+        if (!current) throw new HttpError(404, "message_not_found");
+        if (current.senderId !== userId) throw new HttpError(403, "message_edit_forbidden");
+        if (current.deletedAt) throw new HttpError(409, "message_deleted");
+        const updated = await tx.message.updateMany({
+          where: { id: messageId, conversationId, senderId: userId, deletedAt: null },
+          data: { content, editedAt: new Date() },
+        });
+        if (updated.count !== 1) throw new HttpError(409, "message_changed");
+        const message = await tx.message.findUniqueOrThrow({
+          where: { id: messageId }, include: { replyTo: { select: replySelect }, attachment: { select: {
+            id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
+          } } },
+        });
+        const summaries = await reactionSummaries(tx, conversationId, [messageId], userId);
+        return messageView(message, summaries.get(messageId) ?? []);
       });
-      if (!current) throw new HttpError(404, "message_not_found");
-      if (current.senderId !== userId) throw new HttpError(403, "message_edit_forbidden");
-      if (current.deletedAt) throw new HttpError(409, "message_deleted");
-      const updated = await db.message.updateMany({
-        where: { id: messageId, conversationId, senderId: userId, deletedAt: null },
-        data: { content, editedAt: new Date() },
-      });
-      if (updated.count !== 1) throw new HttpError(409, "message_changed");
-      const message = await db.message.findUniqueOrThrow({
-        where: { id: messageId }, include: { replyTo: { select: replySelect }, attachment: { select: {
-          id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
-        } } },
-      });
-      const summaries = await reactionSummaries(db, conversationId, [messageId], userId);
-      return messageView(message, summaries.get(messageId) ?? []);
     },
 
-    async remove(conversationId: string, userId: string, messageId: string) {
-      await assertCanAccess(db, conversationId, userId);
+    async remove(conversationId: string, userId: string, messageId: string, context?: AuthContext) {
       if (!uuidPattern.test(messageId)) throw new HttpError(400, "invalid_message_id");
-      const current = await db.message.findFirst({
-        where: { id: messageId, conversationId }, include: { replyTo: { select: replySelect }, attachment: { select: {
-          id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
-        } } },
-      });
-      if (!current) throw new HttpError(404, "message_not_found");
-      if (current.senderId !== userId) throw new HttpError(403, "message_delete_forbidden");
-      if (current.deletedAt) return { message: messageView(current), changed: false };
-      const deletedAt = new Date();
-      const message = await db.$transaction(async tx => {
+      return withAccess(conversationId, userId, context, async tx => {
+        const current = await tx.message.findFirst({
+          where: { id: messageId, conversationId }, include: { replyTo: { select: replySelect }, attachment: { select: {
+            id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
+          } } },
+        });
+        if (!current) throw new HttpError(404, "message_not_found");
+        if (current.senderId !== userId) throw new HttpError(403, "message_delete_forbidden");
+        if (current.deletedAt) return { message: messageView(current), changed: false };
+        const deletedAt = new Date();
         const attachment = await tx.attachment.findFirst({
           where: { message: { id: messageId, conversationId } }, select: { id: true, storageKey: true },
         });
@@ -389,20 +436,19 @@ export function createMessageService(db: PrismaClient,
           await tx.attachment.delete({ where: { id: attachment.id } });
           await tx.pendingMediaDeletion.create({ data: { storageKey: attachment.storageKey } });
         }
-        return tx.message.findUniqueOrThrow({
+        const message = await tx.message.findUniqueOrThrow({
           where: { id: messageId }, include: { replyTo: { select: replySelect }, attachment: { select: {
             id: true, fileName: true, contentType: true, category: true, sizeBytes: true,
           } } },
         });
+        return { message: messageView(message), changed: true };
       });
-      return { message: messageView(message), changed: true };
     },
 
-    async setReaction(conversationId: string, userId: string, messageId: string, emoji: string, active: boolean) {
-      await assertCanAccess(db, conversationId, userId);
+    async setReaction(conversationId: string, userId: string, messageId: string, emoji: string, active: boolean, context?: AuthContext) {
       if (!uuidPattern.test(messageId)) throw new HttpError(400, "invalid_message_id");
       validateEmoji(emoji);
-      return db.$transaction(async tx => {
+      return withAccess(conversationId, userId, context, async tx => {
         const message = await tx.$queryRaw<{ id: string }[]>`SELECT message.id FROM messages message
           WHERE message.id = ${messageId}::uuid AND message.conversation_id = ${conversationId}::uuid
             AND message.deleted_at IS NULL AND NOT EXISTS (
@@ -432,43 +478,44 @@ export function createMessageService(db: PrismaClient,
       return summaries.get(messageId) ?? [];
     },
 
-    async markRead(conversationId: string, userId: string, messageId: string) {
-      await assertCanAccess(db, conversationId, userId);
+    async markRead(conversationId: string, userId: string, messageId: string, context?: AuthContext) {
       if (!uuidPattern.test(messageId)) throw new HttpError(400, "invalid_message_id");
-      const target = await db.message.findFirst({
-        where: { id: messageId, conversationId },
-        select: { id: true, createdAt: true, position: true },
-      });
-      if (!target) throw new HttpError(404, "message_not_found");
+      return withAccess(conversationId, userId, context, async tx => {
+        const target = await tx.message.findFirst({
+          where: { id: messageId, conversationId },
+          select: { id: true, createdAt: true, position: true },
+        });
+        if (!target) throw new HttpError(404, "message_not_found");
 
-      const advancedRows = await db.$queryRaw<Array<{
-        conversationId: string;
-        userId: string;
-        lastReadMessageId: string;
-        readAt: Date;
-      }>>`INSERT INTO conversation_read_cursors
-        (conversation_id, user_id, last_read_message_id, last_read_message_created_at, last_read_message_position, read_at)
-      VALUES (${conversationId}::uuid, ${userId}::uuid, ${target.id}::uuid, ${target.createdAt}, ${target.position}, CURRENT_TIMESTAMP)
-      ON CONFLICT (conversation_id, user_id) DO UPDATE
-      SET last_read_message_id = EXCLUDED.last_read_message_id,
-          last_read_message_created_at = EXCLUDED.last_read_message_created_at,
-          last_read_message_position = EXCLUDED.last_read_message_position,
-          read_at = CURRENT_TIMESTAMP
-      WHERE EXCLUDED.last_read_message_position > conversation_read_cursors.last_read_message_position
-      RETURNING conversation_id AS "conversationId", user_id AS "userId",
-                last_read_message_id AS "lastReadMessageId", read_at AS "readAt"`;
-      const cursor = advancedRows[0] ?? await db.conversationReadCursor.findUnique({
-        where: { conversationId_userId: { conversationId, userId } },
-        select: { conversationId: true, userId: true, lastReadMessageId: true, readAt: true },
+        const advancedRows = await tx.$queryRaw<Array<{
+          conversationId: string;
+          userId: string;
+          lastReadMessageId: string;
+          readAt: Date;
+        }>>`INSERT INTO conversation_read_cursors
+          (conversation_id, user_id, last_read_message_id, last_read_message_created_at, last_read_message_position, read_at)
+        VALUES (${conversationId}::uuid, ${userId}::uuid, ${target.id}::uuid, ${target.createdAt}, ${target.position}, CURRENT_TIMESTAMP)
+        ON CONFLICT (conversation_id, user_id) DO UPDATE
+        SET last_read_message_id = EXCLUDED.last_read_message_id,
+            last_read_message_created_at = EXCLUDED.last_read_message_created_at,
+            last_read_message_position = EXCLUDED.last_read_message_position,
+            read_at = CURRENT_TIMESTAMP
+        WHERE EXCLUDED.last_read_message_position > conversation_read_cursors.last_read_message_position
+        RETURNING conversation_id AS "conversationId", user_id AS "userId",
+                  last_read_message_id AS "lastReadMessageId", read_at AS "readAt"`;
+        const cursor = advancedRows[0] ?? await tx.conversationReadCursor.findUnique({
+          where: { conversationId_userId: { conversationId, userId } },
+          select: { conversationId: true, userId: true, lastReadMessageId: true, readAt: true },
+        });
+        if (!cursor) throw new HttpError(409, "read_cursor_unavailable");
+        const event: ConversationReadCursorEvent = {
+          conversationId: cursor.conversationId,
+          userId: cursor.userId,
+          lastReadMessageId: cursor.lastReadMessageId,
+          readAt: cursor.readAt.toISOString(),
+        };
+        return { ...event, advanced: advancedRows.length === 1 };
       });
-      if (!cursor) throw new HttpError(409, "read_cursor_unavailable");
-      const event: ConversationReadCursorEvent = {
-        conversationId: cursor.conversationId,
-        userId: cursor.userId,
-        lastReadMessageId: cursor.lastReadMessageId,
-        readAt: cursor.readAt.toISOString(),
-      };
-      return { ...event, advanced: advancedRows.length === 1 };
     },
 
     async readCursors(conversationId: string, userId: string): Promise<ConversationReadCursorView[]> {
@@ -488,26 +535,27 @@ export function createMessageService(db: PrismaClient,
       }));
     },
 
-    async markDelivered(conversationId: string, userId: string, messageId: string): Promise<DeliveryCursorEvent & { advanced: boolean }> {
-      await assertCanAccess(db, conversationId, userId);
+    async markDelivered(conversationId: string, userId: string, messageId: string, context?: AuthContext): Promise<DeliveryCursorEvent & { advanced: boolean }> {
       if (!uuidPattern.test(messageId)) throw new HttpError(400, "invalid_message_id");
-      const target = await db.message.findFirst({ where: { id: messageId, conversationId },
-        select: { id: true, position: true } });
-      if (!target) throw new HttpError(404, "message_not_found");
-      const advanced = await db.$queryRaw<{ messageId: string; position: bigint; deliveredAt: Date }[]>
-        `INSERT INTO conversation_delivery_cursors (conversation_id, user_id, message_id, position)
-          VALUES (${conversationId}::uuid, ${userId}::uuid, ${target.id}::uuid, ${target.position})
-          ON CONFLICT (conversation_id, user_id) DO UPDATE
-          SET message_id = EXCLUDED.message_id, position = EXCLUDED.position, delivered_at = CURRENT_TIMESTAMP
-          WHERE EXCLUDED.position > conversation_delivery_cursors.position
-          RETURNING message_id AS "messageId", position, delivered_at AS "deliveredAt"`;
-      const cursor = advanced[0] ?? await db.conversationDeliveryCursor.findUnique({
-        where: { conversationId_userId: { conversationId, userId } },
+      return withAccess(conversationId, userId, context, async tx => {
+        const target = await tx.message.findFirst({ where: { id: messageId, conversationId },
+          select: { id: true, position: true } });
+        if (!target) throw new HttpError(404, "message_not_found");
+        const advanced = await tx.$queryRaw<{ messageId: string; position: bigint; deliveredAt: Date }[]>
+          `INSERT INTO conversation_delivery_cursors (conversation_id, user_id, message_id, position)
+            VALUES (${conversationId}::uuid, ${userId}::uuid, ${target.id}::uuid, ${target.position})
+            ON CONFLICT (conversation_id, user_id) DO UPDATE
+            SET message_id = EXCLUDED.message_id, position = EXCLUDED.position, delivered_at = CURRENT_TIMESTAMP
+            WHERE EXCLUDED.position > conversation_delivery_cursors.position
+            RETURNING message_id AS "messageId", position, delivered_at AS "deliveredAt"`;
+        const cursor = advanced[0] ?? await tx.conversationDeliveryCursor.findUnique({
+          where: { conversationId_userId: { conversationId, userId } },
+        });
+        if (!cursor) throw new HttpError(409, "delivery_cursor_unavailable");
+        return { conversationId, userId, lastDeliveredMessageId: cursor.messageId,
+          lastDeliveredPosition: cursor.position.toString(), deliveredAt: cursor.deliveredAt.toISOString(),
+          advanced: advanced.length > 0 };
       });
-      if (!cursor) throw new HttpError(409, "delivery_cursor_unavailable");
-      return { conversationId, userId, lastDeliveredMessageId: cursor.messageId,
-        lastDeliveredPosition: cursor.position.toString(), deliveredAt: cursor.deliveredAt.toISOString(),
-        advanced: advanced.length > 0 };
     },
 
     async deliveryCursors(conversationId: string, userId: string) {

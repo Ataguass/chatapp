@@ -3,6 +3,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -45,11 +46,20 @@ const app = createApp(async () => true, () => {}, {
   calls: { history: callHistory, ice: { stunUrls: ["stun:example.test"], turnUrls: ["turn:example.test"], secret: iceSecret } },
   admin: { ids: adminIds, service: createAdminService(db, messages, limits) },
   authControls: {
-    account: createAccountLifecycle(db), throttle: async () => 0, revokeUserSessions: () => {},
-    revokeSession: () => {}, accountRemoved: () => {},
+    account: createAccountLifecycle(db), throttle: async () => 0,
+    revokeUserSessions: userId => { realtime.in(`user:${userId}`).disconnectSockets(true); },
+    revokeSession: sessionId => { realtime.in(`session:${sessionId}`).disconnectSockets(true); }, accountRemoved: () => {},
   },
   presence,
-  publishBlock: (one, two) => realtime.endCallsBetween(one, two),
+  publishMessageCreated: (id, message) => realtime.publishConversation(id, "message:new", message),
+  publishBlock: (one, two, conversationId) => {
+    realtime.endCallsBetween(one, two);
+    realtime.evictConversation(conversationId);
+  },
+  publishGroupMemberRemoved: event => {
+    realtime.evictConversation(event.conversationId, event.userId);
+    realtime.emitUsers([event.userId], "group:member_removed", event);
+  },
 });
 const server = createServer(app);
 const realtime = createRealtimeGateway(server, { auth, messages, callHistory, presence }, [], () => {});
@@ -424,6 +434,9 @@ async function connect(token: string) {
   let sequence = 0;
   return {
     close: () => ws.close(),
+    closed: () => ws.readyState === WebSocket.CLOSED ? Promise.resolve() : new Promise<void>(resolve => {
+      ws.addEventListener("close", () => resolve(), { once: true });
+    }),
     emit: (event: string, body: unknown) => ws.send("42" + JSON.stringify([event, body])),
     async ack(event: string, body: unknown) {
       const id = String(++sequence);
@@ -438,6 +451,184 @@ async function connect(token: string) {
     },
   };
 }
+
+async function waitForLockHeldBy(pid: number) {
+  const deadline = Date.now() + 3_000;
+  do {
+    const [row] = await db.$queryRaw<{ waiting: boolean }[]>`SELECT EXISTS (
+      SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND ${pid} = ANY(pg_blocking_pids(pid))
+    ) AS waiting`;
+    if (row.waiting) return;
+    await pause(10);
+  } while (Date.now() < deadline);
+  assert.fail("Expected an operation to wait on the held database lock");
+}
+
+test("group removal waits for a current writer, then evicts the socket and denies further mutations", async t => {
+  const owner = await actor(), member = await actor();
+  const group = await conversations.createGroup(owner.id, "Removal ordering", [member.id]);
+  const socket = await connect(member.token);
+  t.after(socket.close);
+  assert.equal((await socket.ack("conversation:join", { conversationId: group.id })).ok, true);
+  const writerEntered = Promise.withResolvers<number>();
+  const letWriterCommit = Promise.withResolvers<void>();
+  const writer = createMessageService(db, async tx => {
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    writerEntered.resolve(pid);
+    await letWriterCommit.promise;
+  });
+  const context = await auth.authenticate(member.token);
+  const send = writer.send(group.id, member.id, { content: "Before removal", clientMessageId: randomUUID() }, undefined, context);
+  const pid = await writerEntered.promise;
+  const removal = request(`/conversations/${group.id}/members/${member.id}`, owner.token, { method: "DELETE" });
+  try { await waitForLockHeldBy(pid); } finally { letWriterCommit.resolve(); }
+  const { message } = await send;
+  assert.equal((await removal).status, 200);
+  assert.equal((await socket.event("group:member_removed")).userId, member.id);
+  assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${group.id}`), false);
+  assert.equal((await socket.ack("conversation:join", { conversationId: group.id })).error, "conversation_access_denied");
+  await assert.rejects(messages.edit(group.id, member.id, message.id, "After removal", context), { code: "conversation_access_denied" });
+});
+
+test("a socket join waiting behind membership removal cannot replenish the revoked room", { timeout: 10_000 }, async t => {
+  const owner = await actor(), member = await actor();
+  const group = await conversations.createGroup(owner.id, "Admission ordering", [member.id]);
+  const socket = await connect(member.token);
+  t.after(socket.close);
+  const locked = Promise.withResolvers<number>();
+  const release = Promise.withResolvers<void>();
+  const revoke = db.$transaction(async tx => {
+    await tx.conversationMember.update({ where: { conversationId_userId: { conversationId: group.id, userId: member.id } },
+      data: { leftAt: new Date() } });
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  });
+  const context = await auth.authenticate(member.token);
+  const join = socket.ack("conversation:join", { conversationId: group.id });
+  const send = assert.rejects(messages.send(group.id, member.id,
+    { content: "After pending removal", clientMessageId: randomUUID() }, undefined, context), { code: "conversation_access_denied" });
+  try { await waitForLockHeldBy(await locked.promise); } finally { release.resolve(); }
+  await revoke;
+  await send;
+  assert.equal((await join).error, "conversation_access_denied");
+  assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${group.id}`), false);
+});
+
+test("leaving a room cancels an in-flight join and allows a later explicit join", { timeout: 10_000 }, async t => {
+  const owner = await actor(), member = await actor();
+  const group = await conversations.createGroup(owner.id, "Join ordering", [member.id]);
+  const socket = await connect(member.token);
+  t.after(socket.close);
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const hold = db.$transaction(async tx => {
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid FROM conversation_members
+      WHERE conversation_id = ${group.id}::uuid AND user_id = ${member.id}::uuid FOR NO KEY UPDATE`;
+    locked.resolve(pid);
+    await release.promise;
+  });
+  const join = socket.ack("conversation:join", { conversationId: group.id });
+  try {
+    await waitForLockHeldBy(await locked.promise);
+    assert.equal((await socket.ack("conversation:leave", { conversationId: group.id })).ok, true);
+  } finally { release.resolve(); }
+  await hold;
+  assert.equal((await join).error, "conversation_access_denied");
+  assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${group.id}`), false);
+  assert.equal((await socket.ack("conversation:join", { conversationId: group.id })).ok, true);
+});
+
+test("blocking orders against direct writes and clears room access for both users", { timeout: 10_000 }, async t => {
+  const sender = await actor(), peer = await actor();
+  const { conversation: { id } } = await conversations.openDirect(sender.id, { userId: peer.id });
+  const socket = await connect(sender.token);
+  t.after(socket.close);
+  assert.equal((await socket.ack("conversation:join", { conversationId: id })).ok, true);
+  const entered = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const writer = createMessageService(db, async tx => {
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    entered.resolve(pid);
+    await release.promise;
+  });
+  const context = await auth.authenticate(sender.token);
+  const input = { content: "Before block", clientMessageId: randomUUID() };
+  const send = writer.send(id, sender.id, input, undefined, context);
+  const pid = await entered.promise;
+  const block = request(`/users/${sender.id}/block`, peer.token, { method: "POST" });
+  try { await waitForLockHeldBy(pid); } finally { release.resolve(); }
+  assert.equal((await send).created, true);
+  assert.equal((await block).status, 204);
+  assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${id}`), false);
+  assert.equal((await socket.ack("conversation:join", { conversationId: id })).error, "messaging_blocked");
+  await assert.rejects(messages.send(id, sender.id, input, undefined, context), { code: "messaging_blocked" });
+});
+
+test("a write waiting on session revocation is denied and the revoked socket disconnects", { timeout: 10_000 }, async t => {
+  const owner = await actor(), member = await actor();
+  const group = await conversations.createGroup(owner.id, "Session ordering", [member.id]);
+  const socket = await connect(member.token);
+  t.after(socket.close);
+  assert.equal((await socket.ack("conversation:join", { conversationId: group.id })).ok, true);
+  const context = await auth.authenticate(member.token);
+  const entered = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const revoke = db.$transaction(async tx => {
+    await tx.userSession.update({ where: { id: context.sessionId }, data: { revokedAt: new Date() } });
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    entered.resolve(pid);
+    await release.promise;
+  });
+  const input = { clientMessageId: randomUUID(), content: "Stale session" };
+  const send = assert.rejects(messages.send(group.id, member.id, input, undefined, context), { code: "unauthorized" });
+  try { await waitForLockHeldBy(await entered.promise); } finally { release.resolve(); }
+  await revoke;
+  await send;
+  assert.equal(await db.message.count({ where: { conversationId: group.id } }), 0);
+  const other = await auth.login({ username: member.username, password, platform: "web", deviceName: "Recovery" });
+  const closed = socket.closed();
+  assert.equal((await request("/auth/logout-all", other.accessToken, { method: "POST" })).status, 204);
+  await closed;
+});
+
+test("socket expiry disconnects at the access deadline and an expired snapshot cannot write", { timeout: 10_000 }, async t => {
+  const owner = await actor(), member = await actor();
+  const group = await conversations.createGroup(owner.id, "Expiry ordering", [member.id]);
+  const context = await auth.authenticate(member.token);
+  await db.userSession.update({ where: { id: context.sessionId }, data: { accessExpiresAt: new Date(Date.now() + 1_000) } });
+  const socket = await connect(member.token);
+  t.after(socket.close);
+  assert.equal((await socket.ack("conversation:join", { conversationId: group.id })).ok, true);
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const hold = db.$transaction(async tx => {
+    await tx.$queryRaw`SELECT user_id FROM conversation_members WHERE conversation_id = ${group.id}::uuid
+      AND user_id = ${member.id}::uuid FOR NO KEY UPDATE`;
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  });
+  const deadlineContext = await auth.authenticate(member.token);
+  const during = assert.rejects(messages.send(group.id, member.id,
+    { clientMessageId: randomUUID(), content: "Expires waiting for access" }, undefined, deadlineContext), { code: "unauthorized" });
+  try {
+    await waitForLockHeldBy(await locked.promise);
+    await socket.closed();
+  } finally { release.resolve(); }
+  await hold;
+  await during;
+  await assert.rejects(messages.send(group.id, member.id,
+    { clientMessageId: randomUUID(), content: "Expired session" }, undefined, context), { code: "unauthorized" });
+  assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${group.id}`), false);
+});
+
+test("committed REST messages still reach authorized Socket.IO recipients", async t => {
+  const sender = await actor(), peer = await actor();
+  const { conversation: { id } } = await conversations.openDirect(sender.id, { userId: peer.id });
+  const socket = await connect(peer.token);
+  t.after(socket.close);
+  assert.equal((await socket.ack("conversation:join", { conversationId: id })).ok, true);
+  const sent = await payload(await request(`/conversations/${id}/messages`, sender.token,
+    json("POST", { clientMessageId: randomUUID(), content: "Live delivery" })), 201);
+  assert.equal((await socket.event("message:new")).id, sent.id);
+});
 
 test("authenticated direct call events persist call history and blocking ends the selected call", async t => {
   const caller = await actor(), recipient = await actor(), outsider = await actor();

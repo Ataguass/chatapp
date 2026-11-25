@@ -50,7 +50,7 @@ services:
     logging: *logging
 
   api:
-    build:
+    build: &api_build
       context: .
       dockerfile: server/Dockerfile
     restart: unless-stopped
@@ -66,6 +66,10 @@ services:
       MEDIA_VIDEO_MAX_BYTES: ${MEDIA_VIDEO_MAX_BYTES:-52428800}
       MEDIA_AUDIO_MAX_BYTES: ${MEDIA_AUDIO_MAX_BYTES:-20971520}
       MEDIA_DOCUMENT_MAX_BYTES: ${MEDIA_DOCUMENT_MAX_BYTES:-26214400}
+      MEDIA_MAX_CONCURRENT_UPLOADS: ${MEDIA_MAX_CONCURRENT_UPLOADS:-4}
+      MEDIA_USER_QUOTA_BYTES: ${MEDIA_USER_QUOTA_BYTES:-536870912}
+      MEDIA_MIN_FREE_BYTES: ${MEDIA_MIN_FREE_BYTES:-1073741824}
+      FCM_DELIVERY_ENABLED: ${FCM_DELIVERY_ENABLED:-false}
       FCM_PROJECT_ID: ${FCM_PROJECT_ID:-}
       FCM_SERVICE_ACCOUNT_FILE: ${FCM_SERVICE_ACCOUNT_FILE:-}
       GOOGLE_AUTH_MODE: ${GOOGLE_AUTH_MODE:-disabled}
@@ -75,10 +79,10 @@ services:
       CALL_TURN_SECRET_FILE: ${CALL_TURN_SECRET_FILE:-}
       SYSTEM_ADMIN_USER_IDS: ${SYSTEM_ADMIN_USER_IDS:-}
       SOCKET_ALLOWED_ORIGINS: ${SOCKET_ALLOWED_ORIGINS:-http://127.0.0.1:3000}
-      DATABASE_URL_FILE: /run/secrets/database_url
+      DATABASE_URL_FILE: /run/secrets/runtime_database_url
       REDIS_URL_FILE: /run/secrets/redis_url
     secrets:
-      - database_url
+      - runtime_database_url
       - redis_url
     volumes:
       - media_data:/var/lib/messaging/media
@@ -101,6 +105,25 @@ services:
       start_period: 30s
     cpus: 0.75
     mem_limit: 768m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+
+  migrate:
+    profiles: [maintenance]
+    build: *api_build
+    command: ["node", "scripts/prisma.ts", "deploy"]
+    environment:
+      MIGRATION_DATABASE_URL_FILE: /run/secrets/migration_database_url
+    secrets:
+      - migration_database_url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    cpus: 0.5
+    mem_limit: 512m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     logging: *logging
 
 volumes:
@@ -112,7 +135,9 @@ secrets:
     file: ./secrets/postgres_password
   redis_password:
     file: ./secrets/redis_password
-  database_url:
-    file: ./secrets/database_url
+  runtime_database_url:
+    file: ./secrets/runtime_database_url
+  migration_database_url:
+    file: ./secrets/migration_database_url
   redis_url:
     file: ./secrets/redis_url

@@ -53,7 +53,7 @@ export function createPushWorker(db: PrismaClient, send: NotificationService["se
     let result: PushResult;
     try {
       result = await send(pushToken.token, { type: "message", conversationId: message.conversationId,
-        messageId: job.messageId }, stop.signal);
+        messageId: job.messageId }, stop.signal, job.createdAt.getTime() + maxAgeMs);
     } catch {
       result = { status: "retry", delayMs: 60_000 };
       if (!stop.signal.aborted) log("push.transport_failed");
@@ -61,7 +61,7 @@ export function createPushWorker(db: PrismaClient, send: NotificationService["se
     if (result.status === "invalid") {
       await db.pushToken.deleteMany({ where: { id: job.pushTokenId, userId: job.recipientId, updatedAt: pushToken.updatedAt } });
     }
-    if (result.status === "retry") {
+    if (result.status === "retry" || result.status === "credential") {
       const backoff = Math.min(15 * 60_000, 60_000 * 2 ** Math.min(4, job.attempts - 1));
       const next = Date.now() + Math.max(result.delayMs, backoff) + Math.floor(Math.random() * 10_000);
       if (next < job.createdAt.getTime() + maxAgeMs) {

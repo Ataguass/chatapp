@@ -196,6 +196,8 @@ Clients generate a UUID `clientMessageId` once per message and reuse it on retri
 
 Upload a single raw file body. Include `Authorization: Bearer <accessToken>`, a supported `Content-Type`, `X-File-Name` (URL-encoded UTF-8 filename), and `X-Client-Message-Id` (UUID). Optional headers are `X-Message-Text` for a caption (up to 4,000 characters) and `X-Reply-To-Message-Id`. Supported formats are JPEG, PNG, WebP, MP4, MPEG audio, WAV, and PDF. The server checks the file signature and enforces limits per category: images 10 MiB, videos 50 MiB, audio 20 MiB, and documents 25 MiB by default. Configure these with `MEDIA_IMAGE_MAX_BYTES`, `MEDIA_VIDEO_MAX_BYTES`, `MEDIA_AUDIO_MAX_BYTES`, and `MEDIA_DOCUMENT_MAX_BYTES`; absolute hard caps are 100, 500, 200, and 100 MiB respectively. The raw file is streamed to private storage; it is never served from a public static directory.
 
+Uploads and media forwards can return `429 media_upload_busy` when all upload slots are reserved, `413 media_quota_exceeded` when the account storage budget is exhausted, or `507 media_storage_unavailable` when disk capacity is low. Use the same client message ID for a retry. Active uploads reserve the declared content length or, when the header is absent, the effective per-file maximum. Stories and attachments share the account budget.
+
 Example upload:
 
 ```http
@@ -236,7 +238,7 @@ Content-Type: application/json
 
 `DELETE /v1/push/tokens/current` removes tokens for the current device. Logout removes that device's token; logout-all removes all of the user's tokens. A newly saved message triggers a generic push for each other active conversation member. The notification does not include message text. The API also emits the normal Socket.IO message event; clients can suppress visible notifications while their conversation is in the foreground.
 
-Delivery uses Firebase Cloud Messaging HTTP v1. Set `FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_FILE` together to enable it. Mount the JSON file read-only as a secret. Leave both unset to disable outbound delivery. iOS remote push requires APNs credentials and remains deferred.
+Delivery uses Firebase Cloud Messaging HTTP v1. Outbound delivery is disabled by default. After provider verification, enable it explicitly with `FCM_DELIVERY_ENABLED=true` and set `FCM_PROJECT_ID` and `FCM_SERVICE_ACCOUNT_FILE` together. Mount the JSON privately as a read-only secret. The worker sets provider lifetimes from the remaining job age and retries transient or sender-credential failures within that age limit. iOS remote push requires APNs credentials and remains deferred.
 
 A message commit queues one job per eligible push token. The worker checks membership, blocking, preferences, the device session and whether the message has been read before dispatch. It retries transient failures with backoff, follows the provider's retry delay and drops stale notifications after one hour. Each notification uses generic text. See [Firebase retry guidance](https://firebase.google.com/docs/cloud-messaging/scale-fcm).
 
@@ -262,7 +264,7 @@ Delivery confirmation uses the same body on `POST /conversations/:id/delivered` 
 
 ## Real-time messaging
 
-The Socket.IO gateway shares the API host and port at `/socket.io/`. Configure exact browser origins with the comma-separated `SOCKET_ALLOWED_ORIGINS` setting. When the list is empty, browser connections with an `Origin` header are denied; native clients without an `Origin` remain supported. The gateway accepts the short-lived access token in the Socket.IO `auth` payload; do not send tokens in query strings.
+The Socket.IO gateway shares the API host and port at `/socket.io/`. Configure exact browser origins with the comma-separated `SOCKET_ALLOWED_ORIGINS` setting. When the list is empty, browser connections with an `Origin` header are denied. Native clients without an `Origin` remain supported. Supply the short-lived access token in the Socket.IO `auth` payload.
 
 ```ts
 const socket = io(apiUrl, { auth: { token: accessToken } });
@@ -299,7 +301,7 @@ socket.emit("conversation:join", { conversationId }, result => {
 | `group:role_changed` | Server → group members | `{ conversationId, userId, role }` |
 | `group:updated` | Server → group members | `{ conversation }` |
 
-Message actions require an authorized joined conversation and are persisted through the same service as REST. Retried sends receive an acknowledgement without broadcasting another `message:new`. The server rechecks membership and direct-chat block status for sends, edits, reactions, reads and typing events, and revalidates the access token once a minute. Blocking a direct peer closes an active call and removes both users' sockets from the direct room. Use the sync cursor and read/delivery APIs after reconnecting. Clients should leave a room when navigating away. Presence assumes one gateway instance. In groups, refresh the scoped presence API to update the member list.
+Message actions require an authorized joined conversation and are persisted through the same service as REST. Retried sends receive an acknowledgement without broadcasting another `message:new`. Writes validate the current session, membership, and direct-chat block state in the transaction. The socket disconnects when its accepted access credential expires. Call `session:authenticate` with a fresh token from the same session before that deadline. Blocking closes an active direct call and evicts both sides from the conversation room. Use sync and read/delivery APIs after reconnecting, and leave a room when navigating away. Presence assumes one gateway instance.
 
 ## Stories
 

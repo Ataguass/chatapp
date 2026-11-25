@@ -36,14 +36,23 @@ function start() {
   const googleAuth = googleVerifier && createGoogleAuthService(services.db, googleVerifier, config.googleAuth.mode);
   const googleCleanup = googleAuth && createGoogleAuthCleanup(services.db, log);
   const notifications = createNotificationService(services.db, {
+    enabled: config.fcmDeliveryEnabled,
     projectId: config.fcmProjectId,
     serviceAccountFile: config.fcmServiceAccountFile,
   }, log);
   const pushWorker = notifications.enabled ? createPushWorker(services.db, notifications.send, log) : undefined;
   const messages = createMessageService(services.db, notifications.enabled ? enqueueMessagePush : undefined);
-  const media = createPrivateMedia(config.mediaStoragePath, config.mediaLimits, () => services.db.mediaPolicy.findMany());
+  const media = createPrivateMedia(config.mediaStoragePath, config.mediaLimits, () => services.db.mediaPolicy.findMany(), {
+    ...config.mediaCapacity,
+    async usageBytes(userId) {
+      const [usage] = await services.db.$queryRaw<{ bytes: bigint }[]>`SELECT
+        (COALESCE((SELECT SUM(size_bytes) FROM attachments WHERE uploaded_by = ${userId}::uuid), 0) +
+         COALESCE((SELECT SUM(size_bytes) FROM stories WHERE user_id = ${userId}::uuid), 0))::bigint AS bytes`;
+      return usage.bytes;
+    },
+  });
   const attachments = createAttachmentService(services.db, messages, media);
-  const mediaCleanup = createMediaCleanup(services.db, config.mediaStoragePath, log);
+  const mediaCleanup = createMediaCleanup(services.db, config.mediaStoragePath, log, { isPending: media.isPending });
   const callHistory = createCallHistory(services.db, log);
   let realtime: ReturnType<typeof createRealtimeGateway> | undefined;
   const presence = createPresenceService(services.db, userId => realtime?.sockets.adapter.rooms.has(`user:${userId}`) ?? false);
@@ -56,8 +65,7 @@ function start() {
       revokeSession: sessionId => realtime?.in(`session:${sessionId}`).disconnectSockets(true),
       revokeUserSessions: userId => realtime?.in(`user:${userId}`).disconnectSockets(true),
       accountRemoved: conversationIds => {
-        for (const conversationId of conversationIds) realtime?.to(`conversation:${conversationId}`)
-          .emit("conversation:invalidated", { conversationId });
+        for (const conversationId of conversationIds) realtime?.publishConversation(conversationId, "conversation:invalidated", { conversationId });
         void mediaCleanup.sweep();
       },
     },
@@ -67,9 +75,8 @@ function start() {
     publishDeviceRevoked: (userId, deviceId) => realtime?.in(`device:${userId}:${deviceId}`).disconnectSockets(true),
     publishBlock: (viewerId, targetId, conversationId) => {
       realtime?.endCallsBetween(viewerId, targetId);
-      const room = `conversation:${conversationId}`;
-      realtime?.in(room).socketsLeave(room);
-      realtime?.to([`user:${viewerId}`, `user:${targetId}`]).emit("conversation:invalidated", { conversationId });
+      realtime?.evictConversation(conversationId);
+      realtime?.emitUsers([viewerId, targetId], "conversation:invalidated", { conversationId });
     },
     conversations: createConversationService(services.db, config.maxGroupMembers),
     messages,
@@ -81,35 +88,34 @@ function start() {
     notifications,
     publishConversationCreated: conversation => {
       if (!realtime) return;
-      const participantRooms = conversation.participants.map(user => `user:${user.id}`);
-      realtime.in(participantRooms).socketsJoin(`conversation:${conversation.id}`);
-      realtime.to(participantRooms).emit("conversation:created", conversation);
+      const participants = conversation.participants.map(user => user.id);
+      realtime.subscribeUsers(participants, conversation.id, conversation);
     },
-    publishReadCursor: event => realtime?.to(`conversation:${event.conversationId}`).emit("conversation:read", event),
-    publishDeliveryCursor: event => realtime?.to(`conversation:${event.conversationId}`).emit("conversation:delivered", event),
-    publishMessagesHidden: ({ userId, ...event }) => realtime?.to(`user:${userId}`).emit("message:hidden", event),
+    publishReadCursor: event => realtime?.publishConversation(event.conversationId, "conversation:read", event),
+    publishDeliveryCursor: event => realtime?.publishConversation(event.conversationId, "conversation:delivered", event),
+    publishMessagesHidden: ({ userId, ...event }) => realtime?.emitUsers([userId], "message:hidden", event),
     publishMessageCreated: (conversationId, message) => {
-      realtime?.to(`conversation:${conversationId}`).emit("message:new", message);
+      realtime?.publishConversation(conversationId, "message:new", message);
     },
     publishMessageUpdated: (conversationId, event) =>
-      realtime?.to(`conversation:${conversationId}`).emit("message:updated", event),
+      realtime?.publishConversation(conversationId, "message:updated", event),
     publishMessageDeleted: (conversationId, event) =>
-      realtime?.to(`conversation:${conversationId}`).emit("message:deleted", event),
+      realtime?.publishConversation(conversationId, "message:deleted", event),
     publishMessageReaction: (conversationId, event) =>
-      realtime?.to(`conversation:${conversationId}`).emit("message:reaction", event),
+      realtime?.publishConversation(conversationId, "message:reaction", event),
     publishGroupMemberAdded: event => {
-      realtime?.in(`user:${event.userId}`).socketsJoin(`conversation:${event.conversationId}`);
-      realtime?.to(`conversation:${event.conversationId}`).emit("group:member_added", event);
+      realtime?.subscribeUsers([event.userId], event.conversationId);
+      realtime?.publishConversation(event.conversationId, "group:member_added", event, undefined, event.userId);
     },
     publishGroupMemberRemoved: event => {
-      realtime?.in(`user:${event.userId}`).socketsLeave(`conversation:${event.conversationId}`);
-      realtime?.to(`conversation:${event.conversationId}`).emit("group:member_removed", event);
-      realtime?.to(`user:${event.userId}`).emit("group:member_removed", event);
+      realtime?.evictConversation(event.conversationId, event.userId);
+      realtime?.publishConversation(event.conversationId, "group:member_removed", event);
+      realtime?.emitUsers([event.userId], "group:member_removed", event);
     },
     publishGroupRoleChanged: event =>
-      realtime?.to(`conversation:${event.conversationId}`).emit("group:role_changed", event),
+      realtime?.publishConversation(event.conversationId, "group:role_changed", event),
     publishGroupUpdated: event =>
-      realtime?.to(`conversation:${event.conversation.id}`).emit("group:updated", event),
+      realtime?.publishConversation(event.conversation.id, "group:updated", event),
   }, config.trustedProxyIps);
   const server = createServer(app);
   server.headersTimeout = 10000;

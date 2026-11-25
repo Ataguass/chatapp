@@ -525,7 +525,9 @@ async function waitForLockWaiters(blockerPid: number, expected: number) {
 }
 
 async function waitForDatabaseExpiry(expiresAt: Date) {
-  const deadline = performance.now() + 4_000;
+  // PostgreSQL runs in a separate VM or process. Allow its clock to reach the
+  // asserted boundary even if the host and database receive different CPU time.
+  const deadline = performance.now() + 8_000;
   let databaseTime: bigint;
   do {
     [{ databaseTime }] = await db.$queryRaw<Array<{ databaseTime: bigint }>>`

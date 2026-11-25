@@ -76,6 +76,7 @@ export function createMessagesRouter(
       const result = await attachments.send({
         conversationId: req.params.conversationId,
         userId: context(res).user.id,
+        context: context(res),
         clientMessageId,
         fileName,
         contentType,
@@ -90,7 +91,7 @@ export function createMessagesRouter(
     });
 
     router.get("/:conversationId/attachments/:attachmentId", authenticated, async (req, res) => {
-      const file = await attachments.open(req.params.conversationId, context(res).user.id, req.params.attachmentId);
+      const file = await attachments.open(req.params.conversationId, context(res).user.id, req.params.attachmentId, context(res));
       await downloadPrivateFile(req, res, file);
     });
 
@@ -101,7 +102,7 @@ export function createMessagesRouter(
         throw new HttpError(400, "invalid_request");
       }
       const result = await attachments.forward(req.params.conversationId, context(res).user.id, req.params.messageId,
-        input.conversationId, input.clientMessageId);
+        input.conversationId, input.clientMessageId, context(res));
       if (result.created) publishMessage?.created?.(result.message.conversationId, result.message);
       res.status(result.created ? 201 : 200).json(result.message);
     });
@@ -116,7 +117,7 @@ export function createMessagesRouter(
     }
     const result = await messages.history(req.params.conversationId, context(res).user.id,
       typeof req.query.before === "string" ? req.query.before : undefined,
-      typeof req.query.limit === "string" ? req.query.limit : undefined);
+      typeof req.query.limit === "string" ? req.query.limit : undefined, context(res));
     res.json(result);
   });
 
@@ -134,11 +135,11 @@ export function createMessagesRouter(
     const body = req.body;
     if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 1 ||
         typeof body.pushMuted !== "boolean") throw new HttpError(400, "invalid_request");
-    res.json(await messages.settings(req.params.conversationId, context(res).user.id, body.pushMuted));
+    res.json(await messages.settings(req.params.conversationId, context(res).user.id, body.pushMuted, context(res)));
   });
 
   router.post("/:conversationId/messages", authenticated, async (req, res) => {
-    const result = await messages.send(req.params.conversationId, context(res).user.id, messageInput(req.body));
+    const result = await messages.send(req.params.conversationId, context(res).user.id, messageInput(req.body), undefined, context(res));
     if (result.created) publishMessage?.created?.(req.params.conversationId, result.message);
     res.status(result.created ? 201 : 200).json(result.message);
   });
@@ -150,7 +151,7 @@ export function createMessagesRouter(
       throw new HttpError(400, "invalid_request");
     }
     const userId = context(res).user.id;
-    const messageIds = await messages.hide(req.params.conversationId, userId, body.messageIds);
+    const messageIds = await messages.hide(req.params.conversationId, userId, body.messageIds, context(res));
     publishMessage?.hidden?.({ conversationId: req.params.conversationId, userId, messageIds });
     res.json({ messageIds });
   });
@@ -161,13 +162,13 @@ export function createMessagesRouter(
       throw new HttpError(400, "invalid_request");
     }
     const message = await messages.edit(req.params.conversationId, context(res).user.id,
-      req.params.messageId, req.body.content);
+      req.params.messageId, req.body.content, context(res));
     publishMessage?.updated?.(req.params.conversationId, { message });
     res.json(message);
   });
 
   router.delete("/:conversationId/messages/:messageId", authenticated, async (req, res) => {
-    const result = await messages.remove(req.params.conversationId, context(res).user.id, req.params.messageId);
+    const result = await messages.remove(req.params.conversationId, context(res).user.id, req.params.messageId, context(res));
     if (result.changed) {
       publishMessage?.deleted?.(req.params.conversationId, {
         conversationId: req.params.conversationId,
@@ -184,14 +185,14 @@ export function createMessagesRouter(
 
   router.post("/:conversationId/messages/:messageId/reactions", authenticated, async (req, res) => {
     const result = await messages.setReaction(req.params.conversationId, context(res).user.id,
-      req.params.messageId, reactionInput(req.body), true);
+      req.params.messageId, reactionInput(req.body), true, context(res));
     if (result.changed) publishMessage?.reaction?.(req.params.conversationId, result);
     res.json(result);
   });
 
   router.delete("/:conversationId/messages/:messageId/reactions", authenticated, async (req, res) => {
     const result = await messages.setReaction(req.params.conversationId, context(res).user.id,
-      req.params.messageId, reactionInput(req.body), false);
+      req.params.messageId, reactionInput(req.body), false, context(res));
     if (result.changed) publishMessage?.reaction?.(req.params.conversationId, result);
     res.json(result);
   });
@@ -205,7 +206,7 @@ export function createMessagesRouter(
         Object.keys(req.body).length !== 1 || typeof req.body.messageId !== "string") {
       throw new HttpError(400, "invalid_request");
     }
-    const result = await messages.markRead(req.params.conversationId, context(res).user.id, req.body.messageId);
+    const result = await messages.markRead(req.params.conversationId, context(res).user.id, req.body.messageId, context(res));
     if (result.advanced) publishReadCursor?.(result);
     res.json(result);
   });
@@ -218,7 +219,7 @@ export function createMessagesRouter(
         Object.keys(req.body).length !== 1 || typeof req.body.messageId !== "string") {
       throw new HttpError(400, "invalid_request");
     }
-    const result = await messages.markDelivered(req.params.conversationId, context(res).user.id, req.body.messageId);
+    const result = await messages.markDelivered(req.params.conversationId, context(res).user.id, req.body.messageId, context(res));
     if (result.advanced) {
       const { advanced: _advanced, ...event } = result;
       publishMessage?.delivered?.(event);

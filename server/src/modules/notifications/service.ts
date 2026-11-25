@@ -9,8 +9,8 @@ const googleTokenUrl = "https://oauth2.googleapis.com/token";
 const fcmScope = "https://www.googleapis.com/auth/firebase.messaging";
 
 type ServiceAccount = { project_id: string; client_email: string; private_key: string };
-type FcmSettings = { projectId?: string; serviceAccountFile?: string };
-export type PushResult = { status: "sent" | "invalid" | "permanent" } | { status: "retry"; delayMs: number };
+type FcmSettings = { enabled?: boolean; projectId?: string; serviceAccountFile?: string };
+export type PushResult = { status: "sent" | "invalid" | "permanent" } | { status: "retry" | "credential"; delayMs: number };
 
 function base64url(value: string | Buffer) {
   return Buffer.from(value).toString("base64url");
@@ -32,12 +32,21 @@ function signedAssertion(account: ServiceAccount) {
   return `${content}.${signer.sign(account.private_key, "base64url")}`;
 }
 
-export function createNotificationService(db: PrismaClient, config: FcmSettings, log: Logger) {
+class SenderCredentialError extends Error {}
+
+function retryDelay(response: Response) {
+  const header = response.headers.get("Retry-After") ?? "";
+  const delay = /^\d+$/.test(header) ? Number(header) * 1_000 : Date.parse(header) - Date.now();
+  return Number.isFinite(delay) && delay > 0 ? delay : 60_000;
+}
+
+export function createNotificationService(db: PrismaClient, config: FcmSettings, log: Logger, request = fetch) {
   if (Boolean(config.projectId) !== Boolean(config.serviceAccountFile)) {
     throw new Error("FCM_PROJECT_ID and FCM_SERVICE_ACCOUNT_FILE must be set together");
   }
   let serviceAccount: ServiceAccount | null = null;
-  if (config.serviceAccountFile) {
+  if (config.enabled && !config.serviceAccountFile) throw new Error("FCM delivery requires a credential file");
+  if (config.enabled && config.serviceAccountFile) {
     const parsed = JSON.parse(readFileSync(config.serviceAccountFile, "utf8")) as Partial<ServiceAccount>;
     if (typeof parsed.project_id !== "string" || typeof parsed.client_email !== "string" ||
         typeof parsed.private_key !== "string" || !parsed.private_key.includes("PRIVATE KEY")) {
@@ -52,18 +61,24 @@ export function createNotificationService(db: PrismaClient, config: FcmSettings,
   async function googleAccessToken(serviceAccount: ServiceAccount, stop: AbortSignal) {
     if (accessToken && accessToken.expiresAt > Date.now() + 60_000) return accessToken.value;
     accessTokenPromise ??= (async () => {
-      const response = await fetch(googleTokenUrl, {
+      let assertion: string;
+      try { assertion = signedAssertion(serviceAccount); }
+      catch { throw new SenderCredentialError(); }
+      const response = await request(googleTokenUrl, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
           grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-          assertion: signedAssertion(serviceAccount),
+          assertion,
         }),
         signal: AbortSignal.any([stop, AbortSignal.timeout(10_000)]),
       });
-      if (!response.ok) throw new Error("FCM OAuth request failed");
+      if (!response.ok) {
+        if (response.status >= 400 && response.status < 500 && response.status !== 429) throw new SenderCredentialError();
+        throw new Error("FCM OAuth request failed");
+      }
       const body = await response.json() as { access_token?: unknown; expires_in?: unknown };
-      if (typeof body.access_token !== "string" || typeof body.expires_in !== "number") {
+      if (typeof body.access_token !== "string" || typeof body.expires_in !== "number" || !Number.isFinite(body.expires_in) || body.expires_in <= 0) {
         throw new Error("FCM OAuth response invalid");
       }
       accessToken = { value: body.access_token, expiresAt: Date.now() + body.expires_in * 1000 };
@@ -72,34 +87,57 @@ export function createNotificationService(db: PrismaClient, config: FcmSettings,
     return accessTokenPromise;
   }
 
-  async function send(token: string, data: Record<string, string>, stop: AbortSignal): Promise<PushResult> {
+  function credentialFailure(): PushResult {
+    log("push.credentials_unavailable");
+    return { status: "credential", delayMs: 5 * 60_000 };
+  }
+
+  async function send(token: string, data: Record<string, string>, stop: AbortSignal, expiresAt: number): Promise<PushResult> {
     if (!serviceAccount || !config.projectId) return { status: "permanent" };
-    const bearer = await googleAccessToken(serviceAccount, stop);
-    const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(config.projectId)}/messages:send`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ message: {
-        token,
-        notification: { title: "New message", body: "Open Chatapp to view your message" },
-        data,
-        android: { priority: "high" },
-        apns: { headers: { "apns-priority": "10" }, payload: { aps: { sound: "default" } } },
-        webpush: { headers: { Urgency: "high" } },
-      } }),
-      signal: AbortSignal.any([stop, AbortSignal.timeout(10_000)]),
-    });
-    if (response.ok) return { status: "sent" };
-    const error = await response.json().catch(() => null) as {
-      error?: { status?: string; details?: Array<{ errorCode?: string }> };
-    } | null;
-    const invalid = error?.error?.details?.some(item => item.errorCode === "UNREGISTERED");
-    if (invalid) return { status: "invalid" };
-    if (response.status === 401) accessToken = undefined;
-    log("push.delivery_failed", { status: response.status });
-    if (response.status !== 429 && response.status < 500) return { status: "permanent" };
-    const retryAfter = response.headers.get("Retry-After") ?? "";
-    const parsed = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
-    return { status: "retry", delayMs: Number.isFinite(parsed) && parsed > 0 ? parsed : 60_000 };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (expiresAt <= Date.now()) return { status: "permanent" };
+      let bearer: string;
+      try { bearer = await googleAccessToken(serviceAccount, stop); }
+      catch (error) {
+        if (error instanceof SenderCredentialError) return credentialFailure();
+        throw error;
+      }
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) return { status: "permanent" };
+      const ttl = Math.min(2_419_200, Math.floor(remaining / 1_000));
+      const response = await request(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(config.projectId)}/messages:send`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ message: {
+          token,
+          notification: { title: "New message", body: "Open Chatapp to view your message" },
+          data,
+          android: { priority: "high", ttl: `${ttl}s` },
+          apns: { headers: { "apns-priority": "10", "apns-expiration": String(Math.floor(expiresAt / 1_000)) },
+            payload: { aps: { sound: "default" } } },
+          webpush: { headers: { Urgency: "high", TTL: String(ttl) } },
+        } }),
+        signal: AbortSignal.any([stop, AbortSignal.timeout(Math.min(10_000, remaining))]),
+      });
+      if (response.ok) return { status: "sent" };
+      const body = await response.json().catch(() => null) as {
+        error?: { details?: Array<{ errorCode?: string }> };
+      } | null;
+      const codes = Array.isArray(body?.error?.details) ? body.error.details.map(item => item?.errorCode) : [];
+      if (response.status === 404 && codes.includes("UNREGISTERED")) return { status: "invalid" };
+      if (codes.includes("THIRD_PARTY_AUTH_ERROR")) return credentialFailure();
+      if (response.status === 401) {
+        // A concurrent job may already have replaced the rejected bearer.
+        if (accessToken?.value === bearer) accessToken = undefined;
+        if (attempt === 0) continue;
+        return credentialFailure();
+      }
+      if (response.status === 403 || (response.status === 404 && !codes.includes("UNREGISTERED"))) return credentialFailure();
+      log("push.delivery_failed", { status: response.status });
+      if (response.status === 429 || response.status >= 500) return { status: "retry", delayMs: retryDelay(response) };
+      return { status: "permanent" };
+    }
+    return credentialFailure();
   }
 
   return {

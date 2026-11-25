@@ -1,5 +1,7 @@
-import { Prisma, PrismaClient } from "@prisma/client";
-import { HttpError } from "../auth/service.ts";
+import { PrismaClient } from "@prisma/client";
+import { HttpError, type AuthContext } from "../auth/service.ts";
+import { requireCurrentSession } from "../auth/account-lock.ts";
+import { lockDirectPair } from "../conversations/access-lock.ts";
 import type { PublicUser } from "@messaging/contracts";
 
 const usernamePattern = /^[a-z0-9_]{3,32}$/;
@@ -117,24 +119,27 @@ export function createUserService(db: PrismaClient) {
       return publicUser(user);
     },
 
-    async block(blockerId: string, blockedId: string) {
+    async block(blockerId: string, blockedId: string, context?: AuthContext) {
       if (blockerId === blockedId) throw new HttpError(400, "cannot_block_self");
       const target = await db.user.findUnique({ where: { id: blockedId, deletedAt: null }, select: { id: true } });
       if (!target) throw new HttpError(404, "user_not_found");
-      try {
-        await db.userBlock.create({ data: { blockerId, blockedId } });
-      } catch (error) {
-        if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002")) throw error;
-      }
-      const [userOneId, userTwoId] = [blockerId, target.id].sort();
-      return db.directConversation.findUnique({
-        where: { userOneId_userTwoId: { userOneId, userTwoId } }, select: { conversationId: true },
+      return db.$transaction(async tx => {
+        if (context) await requireCurrentSession(tx, context);
+        const [userOneId, userTwoId] = [blockerId, target.id].sort();
+        await lockDirectPair(tx, userOneId, userTwoId, true);
+        await tx.userBlock.createMany({ data: { blockerId, blockedId }, skipDuplicates: true });
+        return tx.directConversation.findUnique({ where: { userOneId_userTwoId: { userOneId, userTwoId } },
+          select: { conversationId: true } });
       });
     },
 
-    async unblock(blockerId: string, blockedId: string) {
+    async unblock(blockerId: string, blockedId: string, context?: AuthContext) {
       if (blockerId === blockedId) throw new HttpError(400, "cannot_unblock_self");
-      await db.userBlock.deleteMany({ where: { blockerId, blockedId } });
+      await db.$transaction(async tx => {
+        if (context) await requireCurrentSession(tx, context);
+        await lockDirectPair(tx, blockerId, blockedId, true);
+        await tx.userBlock.deleteMany({ where: { blockerId, blockedId } });
+      });
     },
   };
 }

@@ -39,4 +39,5 @@ table_count=$("${compose[@]}" exec -T postgres psql -X -U messaging -d messaging
   --exit-on-error --single-transaction --no-owner --no-acl < "$backup/database.dump"
 "${compose[@]}" run --rm --no-deps -T --entrypoint tar api \
   --no-same-owner --no-same-permissions -C /var/lib/messaging/media -xzf - < "$backup/media.tar.gz"
+bash infrastructure/scripts/configure-chatapp-database.sh "$project"
 printf 'Restored database and media into %s\n' "$project"

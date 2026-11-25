@@ -1,18 +1,20 @@
 import type { Server as HttpServer, IncomingMessage } from "node:http";
 import { Server, type Socket } from "socket.io";
-import type { PublicMessage } from "@messaging/contracts";
+import type { ConversationSummary, PublicMessage } from "@messaging/contracts";
 import type { AuthService } from "../modules/auth/router.ts";
-import { HttpError } from "../modules/auth/service.ts";
+import { HttpError, type AuthContext, type createAuthService } from "../modules/auth/service.ts";
 import type { MessageService } from "../modules/messages/service.ts";
 import type { Logger } from "../infrastructure/log.ts";
 import type { PresenceService } from "../modules/users/presence.ts";
 import type { CallHistory } from "../modules/calls/history.ts";
 import { createCallSignaling } from "./calls.ts";
 
-type SocketServices = { auth: AuthService; messages: MessageService; presence?: PresenceService; callHistory?: CallHistory };
+type SocketServices = { auth: AuthService & Pick<ReturnType<typeof createAuthService>, "checkSession">;
+  messages: MessageService; presence?: PresenceService; callHistory?: CallHistory };
 type Ack<T = unknown> = (result: { ok: true; data: T } | { ok: false; error: string }) => void;
 type ClientSocket = Socket & {
-  data: { userId?: string; sessionId?: string; deviceId?: string; accessToken?: string; joinedConversations?: Set<string> };
+  data: { userId?: string; sessionId?: string; deviceId?: string; context?: AuthContext;
+    joinedConversations?: Set<string>; joins?: Map<string, { count: number }> };
 };
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -38,7 +40,7 @@ function acknowledge<T>(callback: unknown, result: { ok: true; data: T } | { ok:
 function conversationIdFrom(payload: unknown) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const conversationId = (payload as Record<string, unknown>).conversationId;
-  return typeof conversationId === "string" && uuidPattern.test(conversationId) ? conversationId : null;
+  return typeof conversationId === "string" && uuidPattern.test(conversationId) ? conversationId.toLowerCase() : null;
 }
 
 export function createRealtimeGateway(
@@ -55,7 +57,96 @@ export function createRealtimeGateway(
     },
   });
 
-  const calls = createCallSignaling(io, services.messages.callPeer, services.callHistory);
+  function roomSockets(room: string) {
+    return [...(io.sockets.adapter.rooms.get(room) ?? [])].flatMap(id => {
+      const socket = io.sockets.sockets.get(id) as ClientSocket | undefined;
+      return socket ? [socket] : [];
+    });
+  }
+
+  function live(socket: ClientSocket) {
+    return socket.connected && (socket.data.context?.accessExpiresAt ?? 0) > Date.now();
+  }
+
+  function emitUsers(userIds: string[], event: string, payload: unknown) {
+    for (const socket of userSockets(userIds)) if (live(socket)) socket.emit(event, payload);
+  }
+
+  function userSockets(userIds: string[]) {
+    return [...new Set(userIds.map(id => id.toLowerCase()))].flatMap(id => roomSockets(`user:${id}`));
+  }
+
+  async function joinConversation(socket: ClientSocket, conversationId: string) {
+    const context = socket.data.context;
+    if (!context || !live(socket)) throw new HttpError(401, "unauthorized");
+    const room = `conversation:${conversationId}`;
+    const joins = socket.data.joins!;
+    const attempt = joins.get(conversationId) ?? { count: 0 };
+    joins.set(conversationId, attempt);
+    attempt.count++;
+    try {
+      return await services.messages.withAccess(conversationId, context.user.id, context, async () => {
+        if (!live(socket) || socket.data.context !== context) throw new HttpError(401, "unauthorized");
+        if (joins.get(conversationId) !== attempt) return false;
+        // The single-instance memory adapter joins synchronously while permission is locked.
+        void socket.join(room);
+        socket.data.joinedConversations?.add(conversationId);
+        return true;
+      });
+    } finally {
+      if (--attempt.count === 0 && joins.get(conversationId) === attempt) joins.delete(conversationId);
+    }
+  }
+
+  function subscribeUsers(userIds: string[], conversationId: string, created?: ConversationSummary) {
+    conversationId = conversationId.toLowerCase();
+    authorizeRecipients(conversationId, userSockets(userIds), socket => {
+      void socket.join(`conversation:${conversationId}`);
+      if (created) socket.emit("conversation:created", created);
+    });
+  }
+
+  function evictConversation(conversationId: string, userId?: string) {
+    conversationId = conversationId.toLowerCase();
+    const room = `conversation:${conversationId}`;
+    const sockets = userId ? roomSockets(`user:${userId.toLowerCase()}`) : [...io.sockets.sockets.values()] as ClientSocket[];
+    for (const socket of sockets) {
+      socket.data.joins?.delete(conversationId);
+      socket.data.joinedConversations?.delete(conversationId);
+      void socket.leave(room);
+    }
+  }
+
+  function authorizeRecipients(conversationId: string, candidates: ClientSocket[], deliver: (socket: ClientSocket) => void) {
+    const sockets = candidates.filter(live);
+    const sessions = [...new Set(sockets.map(socket => socket.data.context!.sessionId))];
+    if (!sessions.length) return;
+    void services.messages.withRecipients(conversationId, sessions, allowed => {
+      for (const socket of sockets) {
+        if (live(socket) && allowed.has(socket.data.context!.sessionId)) deliver(socket);
+      }
+    }).catch(() => log("socket.delivery_failed"));
+  }
+
+  function publishConversation(conversationId: string, event: string, payload: unknown, excludeSocket?: string, includeUser?: string) {
+    conversationId = conversationId.toLowerCase();
+    const room = `conversation:${conversationId}`;
+    const sockets = new Set([...roomSockets(room), ...(includeUser ? userSockets([includeUser]) : [])]);
+    authorizeRecipients(conversationId, [...sockets].filter(socket => socket.id !== excludeSocket), socket => {
+      if (socket.rooms.has(room) || (includeUser && socket.data.userId === includeUser.toLowerCase())) socket.emit(event, payload);
+    });
+  }
+
+  const calls = createCallSignaling(io, services.messages.callPeer, (raw, conversationId, work) => {
+    const socket = raw as ClientSocket;
+    const context = socket.data.context!;
+    return services.messages.withAccess(conversationId, context.user.id, context, async () => {
+      if (!live(socket)) throw new HttpError(401, "unauthorized");
+      work();
+    });
+  }, socket => live(socket as ClientSocket), (conversationId, sockets, deliver) => {
+    authorizeRecipients(conversationId, sockets as ClientSocket[], deliver);
+  }, services.callHistory);
 
   io.use(async (socket, next) => {
     const supplied = socket.handshake.auth?.token;
@@ -68,7 +159,7 @@ export function createRealtimeGateway(
       socket.data.userId = context.user.id;
       socket.data.sessionId = context.sessionId;
       socket.data.deviceId = context.deviceId;
-      socket.data.accessToken = supplied;
+      socket.data.context = context;
       next();
     } catch {
       next(new Error("unauthorized"));
@@ -85,6 +176,7 @@ export function createRealtimeGateway(
       return;
     }
     socket.data.joinedConversations = new Set();
+    socket.data.joins = new Map();
     void socket.join([`user:${userId}`, `session:${sessionId}`, `device:${userId}:${deviceId}`]);
     const publishPresence = async (online: boolean) => {
       const presence = services.presence;
@@ -99,27 +191,45 @@ export function createRealtimeGateway(
       }
     };
     if (io.sockets.adapter.rooms.get(`user:${userId}`)?.size === 1) void publishPresence(true);
+    let expiry: ReturnType<typeof setTimeout>;
+    function scheduleExpiry(context: AuthContext) {
+      clearTimeout(expiry);
+      expiry = setTimeout(() => {
+        if (socket.data.context === context) socket.disconnect(true);
+      }, Math.max(0, context.accessExpiresAt - Date.now()));
+      expiry.unref();
+    }
+    function recheckSession() {
+      const context = socket.data.context!;
+      void services.auth.checkSession(context).catch(() => {
+        if (socket.data.context === context) socket.disconnect(true);
+      });
+    }
+    scheduleExpiry(socket.data.context!);
+    recheckSession();
+    const sessionCheck = setInterval(recheckSession, 60_000);
+    sessionCheck.unref();
+    socket.use((packet, next) => {
+      if (packet[0] === "session:authenticate" || live(socket)) next();
+      else {
+        acknowledge(packet.at(-1), { ok: false, error: "unauthorized" });
+        socket.disconnect(true);
+      }
+    });
     calls.attach(socket, userId);
     socket.on("session:authenticate", async (token: unknown, callback: unknown) => {
       if (typeof token !== "string" || !token || token.length > 128) return acknowledge(callback, { ok: false, error: "unauthorized" });
+      const previous = socket.data.context;
       try {
         const context = await services.auth.authenticate(token);
-        if (context.sessionId !== sessionId) return acknowledge(callback, { ok: false, error: "unauthorized" });
-        socket.data.accessToken = token;
+        if (!socket.connected || context.sessionId !== sessionId || socket.data.context !== previous) {
+          return acknowledge(callback, { ok: false, error: "unauthorized" });
+        }
+        socket.data.context = context;
+        scheduleExpiry(context);
         acknowledge(callback, { ok: true, data: null });
       } catch { acknowledge(callback, { ok: false, error: "unauthorized" }); }
     });
-    const sessionCheck = setInterval(() => {
-      const accessToken = socket.data.accessToken;
-      if (!accessToken) {
-        socket.disconnect(true);
-        return;
-      }
-      void services.auth.authenticate(accessToken).catch(() => {
-        if (socket.data.accessToken === accessToken) socket.disconnect(true);
-      });
-    }, 60_000);
-    sessionCheck.unref();
     log("socket.connected");
 
     socket.on("conversation:join", async (payload: unknown, callback?: unknown) => {
@@ -129,10 +239,8 @@ export function createRealtimeGateway(
         return;
       }
       try {
-        await services.messages.authorize(conversationId, userId);
-        await socket.join(`conversation:${conversationId}`);
-        socket.data.joinedConversations?.add(conversationId);
-        acknowledge(callback, { ok: true, data: { conversationId } });
+        const joined = await joinConversation(socket, conversationId);
+        acknowledge(callback, joined ? { ok: true, data: { conversationId } } : { ok: false, error: "conversation_access_denied" });
       } catch (error) {
         const code = errorCode(error);
         if (code === "conversation_access_denied" || code === "messaging_blocked") {
@@ -149,6 +257,7 @@ export function createRealtimeGateway(
         acknowledge(callback, { ok: false, error: "invalid_conversation_id" });
         return;
       }
+      socket.data.joins?.delete(conversationId);
       socket.data.joinedConversations?.delete(conversationId);
       void socket.leave(`conversation:${conversationId}`);
       acknowledge(callback, { ok: true, data: { conversationId } });
@@ -160,7 +269,7 @@ export function createRealtimeGateway(
         return;
       }
       const input = payload as Record<string, unknown>;
-      const conversationId = input.conversationId;
+      const conversationId = typeof input.conversationId === "string" ? input.conversationId.toLowerCase() : input.conversationId;
       const clientMessageId = input.clientMessageId;
       const content = input.content;
       const replyToMessageId = input.replyToMessageId;
@@ -176,9 +285,9 @@ export function createRealtimeGateway(
       }
       try {
         const result = await services.messages.send(conversationId, userId,
-          { clientMessageId, content, replyToMessageId: replyToMessageId as string | null | undefined });
+          { clientMessageId, content, replyToMessageId: replyToMessageId as string | null | undefined }, undefined, socket.data.context);
         if (result.created) {
-          socket.to(`conversation:${conversationId}`).emit("message:new", result.message satisfies PublicMessage);
+          publishConversation(conversationId, "message:new", result.message satisfies PublicMessage, socket.id);
         }
         const data = { message: result.message, created: result.created };
         socket.emit("message:ack", data);
@@ -203,8 +312,8 @@ export function createRealtimeGateway(
         return;
       }
       try {
-        const message = await services.messages.edit(conversationId, userId, input.messageId, input.content);
-        socket.to(`conversation:${conversationId}`).emit("message:updated", { message });
+        const message = await services.messages.edit(conversationId, userId, input.messageId, input.content, socket.data.context);
+        publishConversation(conversationId, "message:updated", { message }, socket.id);
         acknowledge(callback, { ok: true, data: { message } });
       } catch (error) {
         const code = errorCode(error);
@@ -223,10 +332,10 @@ export function createRealtimeGateway(
         return;
       }
       try {
-        const result = await services.messages.remove(conversationId, userId, input.messageId);
+        const result = await services.messages.remove(conversationId, userId, input.messageId, socket.data.context);
         if (result.changed) {
           const event = { conversationId, messageId: result.message.id, deletedAt: result.message.deletedAt! };
-          socket.to(`conversation:${conversationId}`).emit("message:deleted", event);
+          publishConversation(conversationId, "message:deleted", event, socket.id);
         }
         acknowledge(callback, { ok: true, data: result });
       } catch (error) {
@@ -248,11 +357,11 @@ export function createRealtimeGateway(
       }
       try {
         const result = await services.messages.setReaction(
-          conversationId, userId, input.messageId, input.emoji, input.active,
+          conversationId, userId, input.messageId, input.emoji, input.active, socket.data.context,
         );
         if (result.changed) {
           const { changed: _changed, ...event } = result;
-          socket.to(`conversation:${conversationId}`).emit("message:reaction", event);
+          publishConversation(conversationId, "message:reaction", event, socket.id);
         }
         acknowledge(callback, { ok: true, data: result });
       } catch (error) {
@@ -275,10 +384,10 @@ export function createRealtimeGateway(
         return;
       }
       try {
-        const result = await services.messages.markRead(conversationId, userId, messageId);
+        const result = await services.messages.markRead(conversationId, userId, messageId, socket.data.context);
         if (result.advanced) {
           const { advanced: _advanced, ...event } = result;
-          socket.to(`conversation:${conversationId}`).emit("conversation:read", event);
+          publishConversation(conversationId, "conversation:read", event, socket.id);
         }
         acknowledge(callback, { ok: true, data: result });
       } catch (error) {
@@ -295,8 +404,9 @@ export function createRealtimeGateway(
       const conversationId = conversationIdFrom(payload);
       if (!conversationId || !socket.data.joinedConversations?.has(conversationId)) return;
       try {
-        await services.messages.authorize(conversationId, userId);
-        socket.to(`conversation:${conversationId}`).emit(event, { conversationId, userId });
+        await services.messages.withAccess(conversationId, userId, socket.data.context, async () => {
+          if (live(socket)) publishConversation(conversationId, event, { conversationId, userId }, socket.id);
+        });
       } catch {
         socket.data.joinedConversations?.delete(conversationId);
         void socket.leave(`conversation:${conversationId}`);
@@ -306,14 +416,15 @@ export function createRealtimeGateway(
     socket.on("typing:stop", (payload: unknown) => { void typing("typing:stop", payload); });
 
     socket.on("disconnect", reason => {
+      clearTimeout(expiry);
       clearInterval(sessionCheck);
       if (!io.sockets.adapter.rooms.has(`user:${userId}`)) void publishPresence(false);
       for (const conversationId of socket.data.joinedConversations ?? []) {
-        socket.to(`conversation:${conversationId}`).emit("typing:stop", { conversationId, userId });
+        publishConversation(conversationId, "typing:stop", { conversationId, userId }, socket.id);
       }
       log("socket.disconnected", { reason });
     });
   });
 
-  return Object.assign(io, { endCallsBetween: calls.endBetween });
+  return Object.assign(io, { endCallsBetween: calls.endBetween, evictConversation, publishConversation, subscribeUsers, emitUsers });
 }
