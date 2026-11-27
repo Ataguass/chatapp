@@ -546,7 +546,7 @@ test("account deletion still needs the username and removes the Google identity 
 });
 
 async function waitForLockWaiters(blockerPid: number, expected: number) {
-  const deadline = Date.now() + 3_000;
+  const deadline = performance.now() + 3_000;
   do {
     const [{ count }] = await db.$queryRaw<Array<{ count: number }>>`
       WITH RECURSIVE blocked(pid) AS (
@@ -557,7 +557,7 @@ async function waitForLockWaiters(blockerPid: number, expected: number) {
       SELECT (count(*) - 1)::integer AS count FROM blocked`;
     if (count >= expected) return;
     await delay(20);
-  } while (Date.now() < deadline);
+  } while (performance.now() < deadline);
   assert.fail(`Timed out waiting for ${expected} lock waiters`);
 }
 

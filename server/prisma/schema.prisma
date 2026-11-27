@@ -97,6 +97,42 @@ enum CallPushKind {
   @@map("call_push_kind")
 }
 
+enum GroupCallState {
+  provisioning
+  active
+  ended
+  @@map("group_call_state")
+}
+
+enum GroupCallEndReason {
+  ended
+  canceled
+  expired
+  idle
+  revoked
+  room_lost
+  provisioning_failed
+  conversation_deleted
+  @@map("group_call_end_reason")
+}
+
+enum GroupCallInviteState {
+  pending
+  accepted
+  declined
+  expired
+  canceled
+  @@map("group_call_invite_state")
+}
+
+enum GroupCallConnection {
+  reserved
+  connected
+  disconnected
+  left
+  @@map("group_call_connection")
+}
+
 enum ReportCategory {
   spam
   harassment
@@ -315,7 +351,71 @@ model Conversation {
   syncState ConversationSyncState?
   messageChanges ConversationMessageChange[]
   directCalls DirectCall[]
+  groupCalls GroupCall[]
   @@map("conversations")
+}
+
+model GroupCall {
+  id                String              @id @db.Uuid
+  conversationId    String?             @map("conversation_id") @db.Uuid
+  creatorId         String              @map("creator_id") @db.Uuid
+  roomName          String              @unique @map("room_name") @db.VarChar(64)
+  kind              DirectCallKind
+  state             GroupCallState      @default(provisioning)
+  participantLimit  Int                 @map("participant_limit")
+  createdAt         DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  startedAt         DateTime?           @map("started_at") @db.Timestamptz(3)
+  expiresAt         DateTime            @map("expires_at") @db.Timestamptz(3)
+  idleSince         DateTime?           @map("idle_since") @db.Timestamptz(3)
+  endedAt           DateTime?           @map("ended_at") @db.Timestamptz(3)
+  endReason         GroupCallEndReason? @map("end_reason")
+  nextSyncAt        DateTime            @default(now()) @map("next_sync_at") @db.Timestamptz(3)
+  providerDeletedAt DateTime?           @map("provider_deleted_at") @db.Timestamptz(3)
+  conversation      Conversation?       @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  participants      GroupCallParticipant[]
+  invitations       GroupCallInvite[]
+  pushJobs          GroupCallPushJob[]
+  @@index([conversationId, createdAt, id])
+  @@index([creatorId, createdAt])
+  @@index([providerDeletedAt, nextSyncAt])
+  @@map("group_calls")
+}
+
+model GroupCallParticipant {
+  id             String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  groupCallId    String              @map("group_call_id") @db.Uuid
+  userId         String              @map("user_id") @db.Uuid
+  deviceId       String              @map("device_id") @db.Uuid
+  sessionId      String              @map("session_id") @db.Uuid
+  connection     GroupCallConnection @default(reserved)
+  microphone     Boolean             @default(false)
+  camera         Boolean             @default(false)
+  screenShare    Boolean             @default(false) @map("screen_share")
+  lastTokenAt    DateTime            @map("last_token_at") @db.Timestamptz(3)
+  reconnectUntil DateTime?           @map("reconnect_until") @db.Timestamptz(3)
+  call           GroupCall           @relation(fields: [groupCallId], references: [id], onDelete: Cascade)
+  @@unique([groupCallId, userId])
+  @@index([sessionId])
+  @@index([userId])
+  @@map("group_call_participants")
+}
+
+model GroupCallInvite {
+  groupCallId String               @map("group_call_id") @db.Uuid
+  userId      String               @map("user_id") @db.Uuid
+  state       GroupCallInviteState @default(pending)
+  expiresAt   DateTime             @map("expires_at") @db.Timestamptz(3)
+  call        GroupCall            @relation(fields: [groupCallId], references: [id], onDelete: Cascade)
+  @@id([groupCallId, userId])
+  @@index([userId, state, expiresAt])
+  @@map("group_call_invites")
+}
+
+model GroupCallWebhook {
+  id        String   @id @db.VarChar(128)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  @@index([createdAt])
+  @@map("group_call_webhooks")
 }
 
 model DirectCall {
@@ -503,6 +603,7 @@ model PushToken {
   device    UserDevice   @relation(fields: [deviceId, userId], references: [id, userId], onDelete: Cascade, map: "push_tokens_device_user_fkey")
   messageJobs MessagePushJob[]
   callJobs CallPushJob[]
+  groupCallJobs GroupCallPushJob[]
   @@index([userId])
   @@index([deviceId, userId])
   @@map("push_tokens")
@@ -523,6 +624,22 @@ model CallPushJob {
   @@index([expiresAt])
   @@index([pushTokenId])
   @@map("call_push_jobs")
+}
+
+model GroupCallPushJob {
+  groupCallId String    @map("group_call_id") @db.Uuid
+  pushTokenId String    @map("push_token_id") @db.Uuid
+  attempts    Int       @default(0)
+  availableAt DateTime  @default(now()) @map("available_at") @db.Timestamptz(3)
+  expiresAt   DateTime  @map("expires_at") @db.Timestamptz(3)
+  leaseId     String?   @map("lease_id") @db.Uuid
+  call        GroupCall @relation(fields: [groupCallId], references: [id], onDelete: Cascade)
+  pushToken   PushToken @relation(fields: [pushTokenId], references: [id], onDelete: Cascade)
+  @@id([groupCallId, pushTokenId])
+  @@index([availableAt, groupCallId, pushTokenId], map: "group_call_push_jobs_available_idx")
+  @@index([expiresAt])
+  @@index([pushTokenId])
+  @@map("group_call_push_jobs")
 }
 
 model MessagePushJob {

@@ -43,6 +43,9 @@ import type { MessageService } from "./modules/messages/service.ts";
 import type { AttachmentService } from "./modules/messages/attachments.ts";
 import { createNotificationsRouter } from "./modules/notifications/router.ts";
 import type { NotificationService } from "./modules/notifications/service.ts";
+import { createGroupCallsRouter } from "./modules/group-calls/router.ts";
+import type { GroupCallService } from "./modules/group-calls/service.ts";
+import { groupCallDefaults, type GroupCallLimits } from "./modules/group-calls/settings.ts";
 
 type ApiServices = {
   abuse?: AbuseLimiter;
@@ -55,6 +58,7 @@ type ApiServices = {
   stories?: StoryService;
   media?: PrivateMedia;
   calls?: { history: CallHistory; ice: ReturnType<typeof readIceSettings>; lifecycle?: CallLifecycle };
+  groupCalls?: { lifecycle?: GroupCallService; limits: GroupCallLimits };
   admin?: { service: AdminService; ids: ReadonlySet<string> };
   conversations: ConversationService;
   messages: MessageService;
@@ -88,7 +92,7 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
       req.path.startsWith("/v1/auth") ? "auth" : req.path.startsWith("/v1/users") ? "users" :
       req.path.startsWith("/v1/push") ? "push" :
       req.path.startsWith("/v1/stories") ? "stories" : req.path.startsWith("/v1/media") ? "media" :
-      req.path.startsWith("/v1/calls") ? "calls" :
+      req.path.startsWith("/v1/calls") || req.path.startsWith("/v1/group-calls") ? "calls" :
       req.path.startsWith("/v1/admin") ? "admin" : req.path.startsWith("/v1/reports") ? "reports" :
       req.path.startsWith("/v1/conversations") ? "conversations" : "unmatched";
     res.set({ "X-Request-Id": requestId, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
@@ -113,6 +117,18 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
     res.locals.enforceUserBudget = (id: string) => enforce("user", id);
     next();
   });
+  app.post("/v1/group-calls/webhook", express.raw({ type: "application/webhook+json", limit: "32kb", inflate: false }), async (req, res) => {
+    const group = api?.groupCalls?.lifecycle;
+    if (!group) throw new HttpError(404, "not_found");
+    if (!Buffer.isBuffer(req.body)) throw new HttpError(400, "invalid_livekit_webhook");
+    const authorization = req.get("Authorization") ?? "";
+    if (authorization.length > 4096) throw new HttpError(401, "invalid_livekit_webhook");
+    let raw: string;
+    try { raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(req.body); }
+    catch { throw new HttpError(400, "invalid_livekit_webhook"); }
+    await group.webhook(raw, authorization);
+    res.status(204).end();
+  });
   app.use(express.json({ limit: "16kb", strict: true }));
   app.get("/health/live", (_req, res) => {
     res.json({ status: "live" } satisfies HealthResponse);
@@ -131,6 +147,7 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
     app.use("/v1/users", createUsersRouter(api.auth, api.users, api.devices, api.publishDeviceRevoked, api.publishBlock));
     if (api.stories) app.use("/v1/stories", createStoriesRouter(api.auth, api.stories));
     if (api.calls) app.use("/v1/calls", createCallsRouter(api.auth, api.calls.history, api.calls.ice, api.calls.lifecycle));
+    app.use("/v1/group-calls", createGroupCallsRouter(api.auth, api.groupCalls?.lifecycle, api.groupCalls?.limits ?? groupCallDefaults));
     if (api.admin) {
       app.use("/v1/reports", createReportsRouter(api.auth, api.admin.service));
       if (api.media) app.use("/v1/admin", createAdminRouter(api.auth, api.admin, api.media, ready));

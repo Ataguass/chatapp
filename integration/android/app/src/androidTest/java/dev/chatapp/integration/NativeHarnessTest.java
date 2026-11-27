@@ -8,11 +8,46 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import org.json.JSONObject;
 import org.junit.Test;
+import org.junit.Assume;
 import org.junit.runner.RunWith;
 import java.util.UUID;
 
 @RunWith(AndroidJUnit4.class)
 public final class NativeHarnessTest {
+    @Test public void groupCallInvitationAdmissionAndStaleWake() throws Exception {
+        Assume.assumeTrue("Run against a disposable API with LiveKit enabled", "true".equals(InstrumentationRegistry.getArguments().getString("groupCalls")));
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        assertTrue(BuildConfig.API_ORIGIN.startsWith("http://127.0.0.1:"));
+        HarnessApi api = new HarnessApi(context);
+        String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        String password = "synthetic group call harness password";
+        String recipientId = api.signIn("gc_to_" + suffix, password, true).getString("id");
+        JSONObject recipient = api.store.session();
+        api.signIn("gc_from_" + suffix, password, true);
+        JSONObject owner = api.store.session();
+        String conversation = api.authed("/conversations/groups", "POST", new JSONObject().put("title", "Fixture group")
+            .put("userIds", new org.json.JSONArray().put(recipientId))).getString("id");
+        assertTrue(api.authed("/group-calls/capabilities", "GET", null).getBoolean("enabled"));
+        String call = UUID.randomUUID().toString();
+        assertEquals("active", api.startGroupCall(call, conversation, "video").getString("state"));
+        try {
+            api.store.save(recipient);
+            assertEquals("pending", api.groupCallInvitation(call).getString("state"));
+            assertEquals(HarnessMessaging.mayNotify(context), HarnessMessaging.verifyCallAndNotify(context, api, "group_call_incoming", call));
+            JSONObject joined = api.groupCallAction(call, "accept");
+            assertTrue(joined.getString("url").startsWith("ws"));
+            assertFalse(joined.getString("accessToken").isEmpty());
+            assertEquals(1, api.groupCallParticipants(call));
+            assertFalse(HarnessMessaging.verifyCallAndNotify(context, api, "group_call_incoming", call));
+            api.groupCallAction(call, "leave");
+            android.os.SystemClock.sleep(2300);
+            assertTrue(api.groupCallAction(call, "join").has("accessToken"));
+        } finally {
+            api.store.save(owner);
+            assertEquals("ended", api.groupCallAction(call, "end").getString("state"));
+            api.logout();
+        }
+    }
     @Test public void bearerRefreshDeviceRevocationAndNotificationRoute() throws Exception {
         Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
         assertTrue("Instrumentation creates fixtures and requires a loopback API", BuildConfig.API_ORIGIN.startsWith("http://127.0.0.1:"));

@@ -16,6 +16,7 @@ const routes = {
   "modules/stories/router.ts": "/v1/stories",
   "modules/notifications/router.ts": "/v1/push",
   "modules/calls/router.ts": "/v1/calls",
+  "modules/group-calls/router.ts": "/v1/group-calls",
 };
 
 test("checked-in OpenAPI is regenerated from shared contracts and covers the REST router", () => {

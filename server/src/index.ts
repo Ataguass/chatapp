@@ -29,11 +29,16 @@ import { createStoryService } from "./modules/stories/service.ts";
 import { createCallHistory } from "./modules/calls/history.ts";
 import { createCallLifecycle } from "./modules/calls/lifecycle.ts";
 import { createCallPushWorker, enqueueCallPush } from "./modules/calls/push.ts";
+import { createGroupCallService } from "./modules/group-calls/service.ts";
+import { groupCallSettings } from "./modules/group-calls/settings.ts";
+import { createLiveKitProvider } from "./modules/group-calls/provider.ts";
+import { createGroupCallPushWorker, enqueueGroupCallPush } from "./modules/group-calls/push.ts";
 import { readIceSettings } from "./modules/calls/ice.ts";
 import { createAdminService, systemAdminIds } from "./modules/admin/service.ts";
 
 function start() {
   const config = settings(process.env);
+  const groupConfig = groupCallSettings(process.env);
   const profile = config.profileEnabled ? createPerformanceProfile() : undefined;
   const operations = createOperations(writeLog);
   const log = operations.log;
@@ -70,8 +75,16 @@ function start() {
   const mediaCleanup = createMediaCleanup(services.db, config.mediaStoragePath, log, { isPending: media.isPending });
   const callHistory = createCallHistory(services.db);
   let realtime: ReturnType<typeof createRealtimeGateway> | undefined;
+  const groupCalls = groupConfig.enabled ? createGroupCallService(services.db, createLiveKitProvider(groupConfig),
+    groupConfig.limits, groupConfig.publicUrl, ({ kind, call, users }) => {
+      if (call.conversationId) realtime?.publishGroupCall(call.conversationId, `group_call:${kind}`, call.id, users);
+    }, log, notifications.enabled ? enqueueGroupCallPush : undefined) : undefined;
+  const groupPush = groupCalls && notifications.enabled ? createGroupCallPushWorker(services.db, notifications.send,
+    (userId, deviceId) => Boolean(realtime?.sockets.adapter.rooms.get(`device:${userId}:${deviceId}`)?.size), log) : undefined;
+  const groupTimer = groupCalls ? setInterval(() => void groupCalls.sweep(), 1_000) : undefined;
+  groupTimer?.unref();
   const callLifecycle = createCallLifecycle(services.db, messages, (call, previous) => realtime?.publishCall(call, previous),
-    notifications.enabled ? enqueueCallPush : undefined);
+    notifications.enabled ? enqueueCallPush : undefined, callHistory.recover);
   const callPushWorker = notifications.enabled ? createCallPushWorker(services.db, notifications.send,
     (userId, deviceId) => Boolean(realtime?.sockets.adapter.rooms.get(`device:${userId}:${deviceId}`)?.size), log) : undefined;
   let callMaintenance: Promise<void> | undefined;
@@ -90,21 +103,23 @@ function start() {
     authControls: {
       throttle: createAuthThrottle(services.redis),
       account: createAccountLifecycle(services.db),
-      revokeSession: sessionId => realtime?.in(`session:${sessionId}`).disconnectSockets(true),
-      revokeUserSessions: userId => realtime?.in(`user:${userId}`).disconnectSockets(true),
+      revokeSession: sessionId => { realtime?.in(`session:${sessionId}`).disconnectSockets(true); void groupCalls?.cleanupNow(); },
+      revokeUserSessions: userId => { realtime?.in(`user:${userId}`).disconnectSockets(true); void groupCalls?.cleanupNow(); },
       accountRemoved: conversationIds => {
         for (const conversationId of conversationIds) realtime?.publishConversation(conversationId, "conversation:invalidated", { conversationId });
         void mediaCleanup.sweep();
+        void groupCalls?.cleanupNow();
       },
     },
     users: createUserService(services.db),
     devices: createDeviceService(services.db),
     presence,
-    publishDeviceRevoked: (userId, deviceId) => realtime?.in(`device:${userId}:${deviceId}`).disconnectSockets(true),
+    publishDeviceRevoked: (userId, deviceId) => { realtime?.in(`device:${userId}:${deviceId}`).disconnectSockets(true); void groupCalls?.cleanupNow(); },
     publishBlock: (viewerId, targetId, conversationId) => {
       realtime?.endCallsBetween(viewerId, targetId);
       realtime?.evictConversation(conversationId);
       realtime?.emitUsers([viewerId, targetId], "conversation:invalidated", { conversationId });
+      void groupCalls?.cleanupNow();
     },
     conversations: createConversationService(services.db, config.maxGroupMembers),
     messages,
@@ -112,6 +127,7 @@ function start() {
     media,
     stories: createStoryService(services.db, media),
     calls: { history: callHistory, ice, lifecycle: callLifecycle },
+    groupCalls: { lifecycle: groupCalls, limits: groupConfig.limits },
     admin: { service: createAdminService(services.db, messages, config.mediaLimits), ids: adminIds },
     notifications,
     publishConversationCreated: conversation => {
@@ -136,6 +152,7 @@ function start() {
       realtime?.publishConversation(event.conversationId, "group:member_added", event, undefined, event.userId);
     },
     publishGroupMemberRemoved: event => {
+      void groupCalls?.cleanupNow();
       realtime?.evictConversation(event.conversationId, event.userId);
       realtime?.publishConversation(event.conversationId, "group:member_removed", event);
       realtime?.emitUsers([event.userId], "group:member_removed", event);
@@ -163,6 +180,7 @@ function start() {
     stopping = true;
     services.drain();
     clearInterval(callTimer);
+    if (groupTimer) clearInterval(groupTimer);
     profile?.close();
     ops?.close();
     log("server.stopping", { reason });
@@ -170,7 +188,7 @@ function start() {
     gateway.close(async () => {
       try {
         await Promise.all([mediaCleanup.close(), sessionCleanup.close(), googleCleanup?.close(), pushWorker?.close(),
-          callPushWorker?.close(), callMaintenance]);
+          callPushWorker?.close(), callMaintenance, groupPush?.close(), groupCalls?.close()]);
         await services.close();
         process.exitCode = exitCode;
       } catch {

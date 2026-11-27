@@ -155,6 +155,37 @@ export type CallInvitation = { callId: string; conversationId: string; callerId:
 export type DirectCallState = "initiated" | "ringing" | "accepted" | "connecting" | "connected" |
   "declined" | "busy" | "canceled" | "missed" | "expired" | "ended" | "failed";
 export type DirectCallPush = { type: "incoming_call" | "missed_call"; callId: string };
+export type GroupCallCapability = { enabled: boolean; maxParticipants: number; reconnectSeconds: number };
+export type GroupCallSummary = {
+  callId: string;
+  conversationId: string;
+  creatorId: string;
+  kind: CallKind;
+  state: "provisioning" | "active" | "ended";
+  createdAt: string;
+  startedAt: string | null;
+  expiresAt: string;
+  endedAt: string | null;
+  endReason: "ended" | "canceled" | "expired" | "idle" | "revoked" | "room_lost" | "provisioning_failed" | "conversation_deleted" | null;
+  maxParticipants: number;
+};
+export type GroupCallParticipantView = {
+  userId: string;
+  mediaIdentity: string;
+  connection: "reserved" | "connected" | "disconnected" | "left";
+  microphone: boolean;
+  camera: boolean;
+  screenShare: boolean;
+  reconnectUntil: string | null;
+};
+export type GroupCallInvitation = {
+  call: GroupCallSummary;
+  state: "pending" | "accepted" | "declined" | "expired" | "canceled" | null;
+  expiresAt: string | null;
+};
+export type GroupCallAdmission = { call: GroupCallSummary; url: string; accessToken: string; expiresAt: string };
+export type GroupCallHint = { callId: string; conversationId: string };
+export type GroupCallPush = { type: "group_call_incoming"; callId: string };
 export type DirectCallInvitationView = CallInvitation & {
   recipientId: string;
   state: DirectCallState;

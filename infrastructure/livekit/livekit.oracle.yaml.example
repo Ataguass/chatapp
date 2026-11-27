@@ -1,0 +1,53 @@
+# Phase 5 staging template for the pinned LiveKit v1.13.11 image.
+# Copy outside the repository and replace the placeholders before an approved canary.
+port: 7880
+key_file: /run/secrets/livekit_keys
+
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  use_external_ip: false
+  node_ip: REPLACE_WITH_PUBLIC_VNIC_ADDR
+  # Optional group relay through the existing Coturn service, with a private mounted secret.
+  # turn_servers:
+  #   - host: REPLACE_WITH_TURN_HOSTNAME
+  #     port: 5349
+  #     protocol: tls
+  #     secret_file: /run/secrets/coturn_shared_secret
+  #     ttl: 600
+
+room:
+  auto_create: false
+  empty_timeout: 60
+  departure_timeout: 30
+  max_participants: 6
+  enabled_codecs:
+    - mime: audio/opus
+    - mime: video/vp8
+    - mime: video/h264
+
+limit:
+  num_tracks: 96
+  bytes_per_sec: 4000000
+  subscription_limit_video: 5
+  subscription_limit_audio: 5
+  max_metadata_size: 4096
+  max_attributes_size: 4096
+  signal_message_size_limit: 65536
+  max_api_request_body_size: 65536
+
+turn:
+  enabled: false
+
+webhook:
+  api_key: REPLACE_WITH_LIVEKIT_API_KEY_ID
+  urls:
+    - http://api:4080/v1/group-calls/webhook
+
+prometheus:
+  port: 6789
+
+logging:
+  level: info
+  json: true
+  sample: true

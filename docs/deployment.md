@@ -1,5 +1,7 @@
 # Deploying Chatapp
 
+For Phase 5, use the [group calling operations runbook](group-call-operations.md) and its production flag settings, immutable image workflow and optional staging overlay.
+
 ## Phase 3 provider verification and rollback
 
 Phase 3 uses the Phase 2 database schema. Keep one API replica, the existing PostgreSQL runtime role, the existing private media volume, and the Phase 2 Caddy ingress. On an approved rollout, take the encrypted stopped-writer backup and verify the backup marker before replacing the API. Run the usual migration and readiness checks, then check an existing bearer session, a password sign-in, Socket.IO replay via sync, a private attachment, and n8n and Hermes health. Leave `FCM_DELIVERY_ENABLED=false` in production until the provider and physical-device checks pass and deployment is approved.

@@ -78,6 +78,27 @@ public final class HarnessActivity extends Activity {
         }));
         button("Request microphone and camera", () ->
             requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA}, 2));
+        button("Start group voice invitation", () -> startGroupCall("voice"));
+        button("Start group video invitation", () -> startGroupCall("video"));
+        button("Check group invitation", () -> inspectGroupCall(callId.getText().toString()));
+        for (String action : new String[]{"join", "accept", "decline", "leave", "end"}) {
+            button("Group call " + action, () -> {
+                String id = callId.getText().toString();
+                network.execute(() -> {
+                    try {
+                        JSONObject result = api.groupCallAction(id, action);
+                        status(result.has("accessToken") ? "Media admission issued" : "Group call state · " + result.optString("state"));
+                    } catch (Exception error) { failed(error); }
+                });
+            });
+        }
+        button("Refresh group participants", () -> {
+            String id = callId.getText().toString();
+            network.execute(() -> {
+                try { status("Group participant records · " + api.groupCallParticipants(id)); }
+                catch (Exception error) { failed(error); }
+            });
+        });
         button("Notification permission", () -> {
             if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
             else status(HarnessMessaging.mayNotify(this) ? "Notifications enabled" : "Notifications disabled in settings");
@@ -186,7 +207,12 @@ public final class HarnessActivity extends Activity {
 
     private void route(Intent intent) {
         String routedCall = HarnessMessaging.tappedCall(intent);
-        if (routedCall != null) { callId.setText(routedCall); inspectCall(routedCall); return; }
+        if (routedCall != null) {
+            callId.setText(routedCall);
+            if (intent.getBooleanExtra("groupCall", false)) inspectGroupCall(routedCall);
+            else inspectCall(routedCall);
+            return;
+        }
         String id = HarnessMessaging.tappedConversation(this, intent);
         if (id != null) { conversation.setText(id); sync(); }
     }
@@ -194,6 +220,24 @@ public final class HarnessActivity extends Activity {
     private void inspectCall(String id) {
         network.execute(() -> {
             try { status("Call state · " + api.callState(id).getString("state")); }
+            catch (Exception error) { failed(error); }
+        });
+    }
+
+    private void inspectGroupCall(String id) {
+        network.execute(() -> {
+            try { status("Group invitation · " + api.groupCallInvitation(id).optString("state")); }
+            catch (Exception error) { failed(error); }
+        });
+    }
+
+    private void startGroupCall(String kind) {
+        String value = callId.getText().toString().trim();
+        String id = value.isEmpty() ? UUID.randomUUID().toString() : value;
+        callId.setText(id);
+        String conversationId = conversation.getText().toString();
+        network.execute(() -> {
+            try { status("Group call state · " + api.startGroupCall(id, conversationId, kind).getString("state")); }
             catch (Exception error) { failed(error); }
         });
     }

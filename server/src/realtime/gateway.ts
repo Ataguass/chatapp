@@ -155,6 +155,11 @@ export function createRealtimeGateway(
     }).catch(() => log("socket.delivery_failed"));
   }
 
+  function publishGroupCall(conversationId: string, event: string, callId: string, userIds?: string[]) {
+    if (!userIds) return publishConversation(conversationId, event, { conversationId, callId });
+    authorizeRecipients(conversationId, userSockets(userIds), socket => socket.emit(event, { conversationId, callId }));
+  }
+
   function scheduleBatch(conversationId: string, batch: RoomBatch) {
     if (batch.running || batch.timer) return;
     batch.timer = setTimeout(() => {
@@ -526,5 +531,5 @@ export function createRealtimeGateway(
   });
 
   return Object.assign(io, { endCallsBetween: calls.endBetween, publishCall: calls.changed,
-    evictConversation, publishConversation, subscribeUsers, emitUsers });
+    evictConversation, publishConversation, publishGroupCall, subscribeUsers, emitUsers });
 }

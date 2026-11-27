@@ -123,6 +123,26 @@ final class HarnessApi {
         return authed("/calls/" + UUID.fromString(id) + "/" + action, "POST", null);
     }
 
+    JSONObject startGroupCall(String id, String conversation, String kind) throws Exception {
+        return authed("/group-calls", "POST", new JSONObject().put("callId", UUID.fromString(id).toString())
+            .put("conversationId", UUID.fromString(conversation).toString()).put("kind", kind));
+    }
+
+    JSONObject groupCallInvitation(String id) throws Exception {
+        return authed("/group-calls/" + UUID.fromString(id) + "/invitation", "GET", null);
+    }
+
+    JSONObject groupCallAction(String id, String action) throws Exception {
+        return authed("/group-calls/" + UUID.fromString(id) + "/" + action, "POST", null);
+    }
+
+    int groupCallParticipants(String id) throws Exception {
+        JSONObject current = store.session();
+        if (current == null) throw new Failure(401);
+        return ((JSONArray) exchange("/group-calls/" + UUID.fromString(id) + "/participants", "GET", null,
+            current.getString("accessToken"))).length();
+    }
+
     String currentDevice() throws Exception {
         JSONObject current = store.session();
         if (current == null) throw new Failure(401);

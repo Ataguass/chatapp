@@ -55,6 +55,8 @@ test("a crashed worker leaves recoverable leases and each active installation is
   chats.push(conversation.id);
   const sent = await messages.send(conversation.id, sender.session.user.id, { clientMessageId: randomUUID(), content: "Private fixture" });
   assert.equal(await db.messagePushJob.count({ where: { messageId: sent.message.id } }), 2);
+  // Force the fixtures due independently of host or database wall-clock corrections.
+  await db.messagePushJob.updateMany({ where: { messageId: sent.message.id }, data: { availableAt: new Date(0) } });
 
   // This child claims jobs with a transport that stalls before returning a provider result.
   const script = "import { PrismaClient } from '@prisma/client';" +

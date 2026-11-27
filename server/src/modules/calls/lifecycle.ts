@@ -38,7 +38,7 @@ function terminal(call: DirectCall, now: Date, accepting = false): Prisma.Direct
 type QueueCall = (tx: Prisma.TransactionClient, call: DirectCall, kind: "incoming_call" | "missed_call") => PromiseLike<unknown> | undefined;
 
 export function createCallLifecycle(db: PrismaClient, messages: Pick<MessageService, "withAccess">,
-  changed: CallChanged, enqueue?: QueueCall) {
+  changed: CallChanged, enqueue?: QueueCall, recover?: () => Promise<unknown>) {
   async function update(tx: Prisma.TransactionClient, call: DirectCall, data: Prisma.DirectCallUpdateInput) {
     const current = await tx.directCall.update({ where: { id: call.id }, data });
     if (!call.endedAt && (current.state === "missed" || current.state === "expired")) await enqueue?.(tx, current, "missed_call");
@@ -63,6 +63,7 @@ export function createCallLifecycle(db: PrismaClient, messages: Pick<MessageServ
     work: (tx: Prisma.TransactionClient, call: DirectCall, now: Date) => Promise<T>) {
     if (!uuid.test(id)) throw new HttpError(400, "invalid_call_id");
     id = id.toLowerCase();
+    await recover?.();
     const userId = context.user.id;
     const initial = await db.directCall.findFirst({ where: { id, OR: [{ callerId: userId }, { recipientId: userId }] },
       select: { conversationId: true } });
@@ -89,6 +90,7 @@ export function createCallLifecycle(db: PrismaClient, messages: Pick<MessageServ
       if (typeof callId !== "string" || !uuid.test(callId) || typeof conversationId !== "string" ||
           !uuid.test(conversationId) || (kind !== "voice" && kind !== "video")) throw new HttpError(400, "invalid_call");
       const id = callId.toLowerCase(), conversation = conversationId.toLowerCase(), callerId = context.user.id;
+      await recover?.();
       const result = await messages.withAccess(conversation, callerId, context, async (tx, pair) => {
         if (!pair) throw new HttpError(400, "direct_calls_only");
         const recipientId = pair.userOneId === callerId ? pair.userTwoId : pair.userOneId;
@@ -129,6 +131,7 @@ export function createCallLifecycle(db: PrismaClient, messages: Pick<MessageServ
     get,
 
     async incoming(context: AuthContext) {
+      await recover?.();
       const rows = await db.directCall.findMany({ where: { recipientId: context.user.id, state: "ringing", endedAt: null },
         select: { id: true }, orderBy: { startedAt: "desc" }, take: 8 });
       const calls = [];

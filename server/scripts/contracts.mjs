@@ -230,6 +230,21 @@ write("delete", P+"/tokens/current", "removePushToken", undefined, null);
 get("/v1/calls/ice", "getCallIce", ref("CallIceConfiguration"));
 get("/v1/calls/history", "listCalls", page("calls", ref("DirectCallRecord")), [cursor]);
 get("/v1/calls/{callId}", "getCall", ref("DirectCallRecord"));
+const GC = "/v1/group-calls";
+get(GC + "/capabilities", "getGroupCallCapabilities", ref("GroupCallCapability"));
+variants(GC, "startGroupCall", object({ callId: uid, conversationId: uid, kind: ref("CallKind") }), ref("GroupCallSummary"));
+get(GC + "/invitations", "listGroupCallInvitations", list(ref("GroupCallInvitation")));
+get(GC + "/history", "listGroupCallHistory", page("calls", ref("GroupCallSummary")), [query("conversationId", uid, true), cursor]);
+get(GC + "/{callId}", "getGroupCall", ref("GroupCallSummary"));
+get(GC + "/{callId}/invitation", "getGroupCallInvitation", ref("GroupCallInvitation"));
+get(GC + "/{callId}/participants", "listGroupCallParticipants", list(ref("GroupCallParticipantView")));
+for (const action of ["join", "accept", "decline", "leave", "cancel", "end"]) {
+  write("post", GC + "/{callId}/" + action, action + "GroupCall", undefined,
+    ref(action === "join" || action === "accept" ? "GroupCallAdmission" : action === "decline" ? "GroupCallInvitation" : "GroupCallSummary"));
+}
+route("post", GC + "/webhook", "receiveLiveKitWebhook", { public: true,
+  params: [header("Authorization", true, "LiveKit JWT signing the exact raw payload")], upload: ["application/webhook+json"],
+  ok: { 204: success(undefined, "Verified and recorded") }, description: "Private provider ingress. Apply a separate source limit." });
 const callView = ref("DirectCallInvitationView");
 const callStart = object({ callId: uid, conversationId: uid, kind: ref("CallKind") });
 variants("/v1/calls", "startDirectCall", callStart, callView);
@@ -281,6 +296,7 @@ const clientEvents = {
   "call:end": client(callRef), "call:signal": client(signal),
 };
 const serverEvents = {
+  "group_call:invitation": ref("GroupCallHint"), "group_call:updated": ref("GroupCallHint"), "group_call:participants": ref("GroupCallHint"),
   "conversation:created": ref("ConversationSummary"), "conversation:invalidated": conversationId,
   "conversation:read": ref("ConversationReadCursorEvent"), "conversation:delivered": ref("DeliveryCursorEvent"),
   "message:new": ref("PublicMessage"), "message:ack": ref("MessageAckEvent"), "message:updated": ref("MessageUpdatedEvent"),

@@ -1,0 +1,72 @@
+# Opt-in canary overlay. Keep the effective Chatapp group and FCM flags disabled on production.
+services:
+  api:
+    environment:
+      GROUP_CALLS_ENABLED: ${CHATAPP_GROUP_STAGING_ENABLED:-false}
+      FCM_DELIVERY_ENABLED: "false"
+      LIVEKIT_INTERNAL_URL: http://livekit:7880
+      LIVEKIT_PUBLIC_URL: ${CHATAPP_LIVEKIT_PUBLIC_URL:?Set the WSS origin for the staging SFU}
+      LIVEKIT_API_KEY_FILE: /run/secrets/livekit_api_key
+      LIVEKIT_API_SECRET_FILE: /run/secrets/livekit_api_secret
+      GROUP_CALL_MAX_ACTIVE: ${GROUP_CALL_MAX_ACTIVE:-1}
+      GROUP_CALL_MAX_PARTICIPANTS: ${GROUP_CALL_MAX_PARTICIPANTS:-6}
+      GROUP_CALL_LIFETIME_SECONDS: ${GROUP_CALL_LIFETIME_SECONDS:-3600}
+      GROUP_CALL_IDLE_SECONDS: ${GROUP_CALL_IDLE_SECONDS:-60}
+      GROUP_CALL_RECONNECT_SECONDS: ${GROUP_CALL_RECONNECT_SECONDS:-25}
+      GROUP_CALL_JOIN_TOKEN_SECONDS: ${GROUP_CALL_JOIN_TOKEN_SECONDS:-45}
+      GROUP_CALL_STARTS_PER_MINUTE: ${GROUP_CALL_STARTS_PER_MINUTE:-2}
+      GROUP_CALL_TOKEN_INTERVAL_SECONDS: ${GROUP_CALL_TOKEN_INTERVAL_SECONDS:-2}
+    secrets:
+      - livekit_api_key
+      - livekit_api_secret
+    networks:
+      - default
+      - group_media
+  livekit:
+    # livekit-server v1.13.11
+    image: livekit/livekit-server@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    profiles: [group-staging]
+    user: "65532:65532"
+    command: [--config, /run/secrets/livekit_config]
+    secrets:
+      - livekit_config
+      - livekit_keys
+    networks:
+      - group_media
+    ports:
+      - "127.0.0.1:7880:7880/tcp"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    cpus: 0.75
+    mem_limit: 512m
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,nosuid,nodev,noexec
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -T, "2", -O, /dev/null, http://127.0.0.1:7880/]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  group_media:
+    driver: bridge
+
+secrets:
+  livekit_config:
+    file: ${CHATAPP_LIVEKIT_CONFIG_FILE:?Set the private path to livekit.yaml}
+  livekit_keys:
+    file: ${CHATAPP_LIVEKIT_KEYS_FILE:?Set the private path to keys.yaml}
+  livekit_api_key:
+    file: ${CHATAPP_LIVEKIT_API_KEY_FILE:?Set the private path to the API key ID file}
+  livekit_api_secret:
+    file: ${CHATAPP_LIVEKIT_API_SECRET_FILE:?Set the private path to the API secret file}

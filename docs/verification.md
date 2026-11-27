@@ -1,5 +1,7 @@
 # Backend verification
 
+See the [Phase 5 release verification](phase-5-verification.md) for group calling, local media and messaging measurements, the Android harness and outstanding release gates.
+
 See [Phase 4 direct calling](direct-calling.md) for the Google contention investigation, call lifecycle checks, restore evidence, and the physical-device release matrix.
 
 ## Phase 3 performance, Google and push verification

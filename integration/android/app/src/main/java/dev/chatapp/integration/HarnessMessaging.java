@@ -23,7 +23,7 @@ public final class HarnessMessaging extends FirebaseMessagingService {
 
     @Override public void onMessageReceived(RemoteMessage message) {
         String type = message.getData().get("type");
-        if ("incoming_call".equals(type) || "missed_call".equals(type)) {
+        if ("incoming_call".equals(type) || "missed_call".equals(type) || "group_call_incoming".equals(type)) {
             try { verifyCallAndNotify(this, new HarnessApi(this), type, message.getData().get("callId")); }
             catch (Exception ignored) { /* A push hint without current state cannot display an incoming call. */ }
             return;
@@ -52,13 +52,16 @@ public final class HarnessMessaging extends FirebaseMessagingService {
     static boolean verifyCallAndNotify(Context context, HarnessApi api, String type, String id) throws Exception {
         Intent tap = callRoute(context, id);
         if (tap == null) return false;
-        JSONObject call = api.callState(id);
-        boolean incoming = "incoming_call".equals(type);
+        boolean group = "group_call_incoming".equals(type);
+        JSONObject call = group ? api.groupCallInvitation(id) : api.callState(id);
+        if (group) tap.putExtra("groupCall", true);
+        boolean incoming = group || "incoming_call".equals(type);
         String state = call.getString("state");
         long remaining = incoming && !call.isNull("expiresAt")
             ? Instant.parse(call.getString("expiresAt")).toEpochMilli() - System.currentTimeMillis() : 0;
         NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (incoming ? !"ringing".equals(state) || remaining <= 0 :
+        boolean ring = group ? "pending".equals(state) && "active".equals(call.getJSONObject("call").getString("state")) : "ringing".equals(state);
+        if (incoming ? !ring || remaining <= 0 :
                 !"missed_call".equals(type) || !("missed".equals(state) || "expired".equals(state))) {
             manager.cancel(id, 1);
             return false;
@@ -67,7 +70,7 @@ public final class HarnessMessaging extends FirebaseMessagingService {
         PendingIntent target = PendingIntent.getActivity(context, 0, tap,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder notification = new Notification.Builder(context, HarnessApp.CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(incoming ? "Incoming call" : "Missed call")
+            .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(group ? "Incoming group call" : incoming ? "Incoming call" : "Missed call")
             .setContentText("Open Chatapp to check call status").setAutoCancel(true).setContentIntent(target);
         if (incoming) notification.setTimeoutAfter(remaining);
         manager.notify(id, 1, notification.build());

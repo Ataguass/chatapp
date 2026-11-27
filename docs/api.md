@@ -353,6 +353,24 @@ The gateway persists an invitation when an authorized direct-chat member sends `
 
 Call records include `startedAt`, `acceptedAt`, `endedAt` and `endReason`. Existing records can contain the legacy `offline` reason. Call media, SDP offers and ICE candidates are ephemeral. Current clients can discover durable invitations after reconnect through `GET /v1/calls/invitations`. Always fetch `GET /v1/calls/{callId}/invitation` before ringing from a push or socket hint. Only `ringing` with a future `expiresAt` is actionable. See the [direct call lifecycle and retry rules](direct-calling.md) and [Coturn's TURN REST authentication documentation](https://github.com/coturn/coturn/blob/master/man/man1/turnserver.1).
 
+## Group calls
+
+Group calls use the independent `/v1/group-calls` routes. All client endpoints use the existing session authentication. Capabilities remains readable while the feature is disabled.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/group-calls/capabilities` | Availability, participant limit and reconnect window |
+| POST | `/group-calls` | Start a call with a client-generated `callId`, group `conversationId` and `kind` of `voice` or `video` |
+| GET | `/group-calls/invitations` | Discover your pending and unexpired invitations |
+| GET | `/group-calls/:callId/invitation` | Check the current account's invitation before ringing |
+| GET | `/group-calls/:callId` | Read authoritative call state |
+| GET | `/group-calls/history?conversationId=…&cursor=…` | Page through authorized group call history |
+| GET | `/group-calls/:callId/participants` | Read connection and track flags, and map LiveKit media identities to group members |
+| POST | `/group-calls/:callId/{accept,join}` | Select an eligible device and obtain a short-lived LiveKit grant |
+| POST | `/group-calls/:callId/{decline,leave,cancel,end}` | Update the invitation, participant or call state |
+
+On a successful start, the first writer receives `201` and a matching retry receives `200`. Admission can return `409` for a full or closed call or an account using another device, `429` for issuance throttling, and `503` when group calls are disabled or the provider cannot perform an operation. Socket.IO emits `group_call:invitation`, `group_call:updated` and `group_call:participants` hints with the call and conversation IDs. The private signed webhook is reserved for LiveKit. [Group call integration rules](group-calling.md) · [REST contract](../server/contracts/openapi.json) · [Socket.IO contract](../server/contracts/socketio.json)
+
 ## Reporting and administration
 
 `POST /reports` accepts `{ "conversationId": "…", "messageId": "…", "category": "spam", "details": "…" }`. Categories are spam, harassment, inappropriate and other. Only someone who can access the message can report it, and the same reporter and message pair returns the existing report. An administrator can review the queue without a copy of message content in the report.
@@ -367,4 +385,4 @@ Call records include `startedAt`, `acceptedAt`, `endedAt` and `endReason`. Exist
 
 System administration is granted to explicit user UUIDs listed in `SYSTEM_ADMIN_USER_IDS`. Group roles grant no system permission. A policy update requires `enabled`, `maxBytes` and `contentTypes`. The configured environment byte ceiling and the server's supported MIME types still bound the effective policy. Policy changes affect future uploads and forwarding, while previously authorized downloads remain available.
 
-Group-call media via LiveKit, incoming-call push, iOS remote push and end-to-end encryption remain separate milestones.
+iOS remote push and end-to-end encryption remain separate milestones.

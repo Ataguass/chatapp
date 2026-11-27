@@ -38,7 +38,7 @@ const auth = createAuthService(db);
 const messages = createMessageService(db, enqueueMessagePush);
 const conversations = createConversationService(db);
 const callHistory = createCallHistory(db);
-const callLifecycle = createCallLifecycle(db, messages, (call, previous) => realtime.publishCall(call, previous), enqueueCallPush);
+const callLifecycle = createCallLifecycle(db, messages, (call, previous) => realtime.publishCall(call, previous), enqueueCallPush, callHistory.recover);
 const iceSecret = "a-disposable-test-turn-credential-secret";
 const presence = createPresenceService(db, userId => realtime.sockets.adapter.rooms.has(`user:${userId}`));
 const adminIds = new Set<string>();
@@ -709,6 +709,16 @@ test("room fanout serves the new bearer and excludes a socket with the rotated b
     json("POST", { clientMessageId: randomUUID(), content: "Current bearer only" })), 201);
   assert.equal((await currentSocket.event("message:new")).id, sent.id);
   await assert.rejects(oldSocket.event("message:new"), /Timed out waiting/);
+});
+
+test("group call capability is disabled by default without affecting the direct call API", async () => {
+  const user = await actor();
+  const response = await payload(await request("/group-calls/capabilities", user.token), 200);
+  assert.equal(response.enabled, false);
+  assert.equal((await request("/group-calls", user.token, json("POST", {
+    callId: randomUUID(), conversationId: randomUUID(), kind: "voice",
+  }))).status, 503);
+  assert.equal((await request("/calls/history", user.token)).status, 200);
 });
 
 test("offline invitations are durable and concurrent acceptance selects exactly one device", async () => {

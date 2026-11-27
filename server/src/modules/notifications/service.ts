@@ -105,8 +105,8 @@ export function createNotificationService(db: PrismaClient, config: FcmSettings,
       const remaining = expiresAt - Date.now();
       if (remaining <= 0) return { status: "permanent" };
       const ttl = Math.min(2_419_200, Math.floor(remaining / 1_000));
-      const call = data.type === "incoming_call" || data.type === "missed_call";
-      const incoming = data.type === "incoming_call";
+      const incoming = data.type === "incoming_call" || data.type === "group_call_incoming";
+      const call = incoming || data.type === "missed_call";
       const identifier = call ? data.callId : data.messageId;
       const tag = /^[0-9a-f-]{36}$/i.test(identifier ?? "") ? identifier : undefined;
       const notification = call ? { title: "Missed call", body: "Open Chatapp to view your calls" } :

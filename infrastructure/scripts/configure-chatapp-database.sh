@@ -84,6 +84,12 @@ DO $$ DECLARE item record; BEGIN
     ('story_privacy', 'SELECT, INSERT, UPDATE, DELETE'),
     ('story_audience', 'SELECT, INSERT, DELETE'),
     ('direct_calls', 'SELECT, INSERT, UPDATE, DELETE'),
+    ('call_push_jobs', 'SELECT, INSERT, UPDATE, DELETE'),
+    ('group_calls', 'SELECT, INSERT, UPDATE'),
+    ('group_call_participants', 'SELECT, INSERT, UPDATE'),
+    ('group_call_invites', 'SELECT, INSERT, UPDATE'),
+    ('group_call_webhooks', 'SELECT, INSERT, DELETE'),
+    ('group_call_push_jobs', 'SELECT, INSERT, UPDATE, DELETE'),
     ('moderation_reports', 'SELECT, INSERT, UPDATE, DELETE'),
     ('media_policies', 'SELECT, INSERT, UPDATE')
   ) AS grants(name, privileges)

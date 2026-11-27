@@ -151,6 +151,10 @@ test("native clients recover messages and their positions after interruption and
   const activeId = randomUUID(), pendingId = randomUUID();
   await one.client.json("/calls", "POST", { callId: activeId, conversationId: direct.id, kind: "voice" }, 201);
   await two.client.json(`/calls/${activeId}/accept`, "POST");
+  // A DB timestamp ahead of the next API process clock must not hide an interrupted call.
+  const skewed = await db.$executeRaw`UPDATE direct_calls SET started_at = clock_timestamp() + interval '1 minute',
+    accepted_at = clock_timestamp() + interval '1 minute' WHERE id = ${activeId}::uuid`;
+  assert.equal(skewed, 1);
   const four = await register("android");
   const pendingDirect = await three.client.json("/conversations/direct", "POST", { userId: four.client.session!.user.id }, 201);
   await three.client.json("/calls", "POST", { callId: pendingId, conversationId: pendingDirect.id, kind: "video" }, 201);

@@ -11,13 +11,13 @@ function view(row: Omit<DirectCallRecord, "startedAt" | "acceptedAt" | "endedAt"
     acceptedAt: acceptedAt?.toISOString() ?? null, endedAt: endedAt?.toISOString() ?? null, endReason };
 }
 
-export function createCallHistory(db: PrismaClient, bootedAt = new Date()) {
+export function createCallHistory(db: PrismaClient) {
   let recovery: Promise<unknown> | undefined;
   function recover() {
-    recovery ??= db.directCall.updateMany({
-      where: { endedAt: null, startedAt: { lt: bootedAt }, OR: [{ expiresAt: null }, { acceptedAt: { not: null } }] },
-      data: { endedAt: bootedAt, endReason: "interrupted", state: "failed" },
-    }).catch(error => {
+    // The single API replica gates new direct calls on this one-time recovery.
+    recovery ??= db.$executeRaw`UPDATE direct_calls SET state = 'failed', end_reason = 'interrupted',
+      ended_at = GREATEST(clock_timestamp(), started_at, accepted_at)
+      WHERE ended_at IS NULL AND (expires_at IS NULL OR accepted_at IS NOT NULL)`.catch(error => {
       recovery = undefined;
       throw error;
     });
