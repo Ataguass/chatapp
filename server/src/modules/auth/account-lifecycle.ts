@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { findActiveSession, lockActiveAccount, markAccountChanged } from "./account-lock.ts";
+import { googleTransaction, type RecordGoogleExpiry } from "./google-transaction.ts";
 import { hashPassword } from "./passwords.ts";
 import { confirmCurrentPassword, HttpError, validatePassword, type AuthContext } from "./service.ts";
 
@@ -25,7 +26,7 @@ export type GoogleAccountAction = "recovery_codes" | "delete_account";
 export type AccountConfirmation = string | {
   googleProof: string;
   consumeGoogleProof: (
-    tx: Prisma.TransactionClient, context: AuthContext, action: GoogleAccountAction, googleProof: string,
+    tx: Prisma.TransactionClient, context: AuthContext, action: GoogleAccountAction, googleProof: string, recordExpiry: RecordGoogleExpiry,
   ) => Promise<void>;
 };
 
@@ -33,11 +34,19 @@ async function prepareAccountConfirmation(
   db: PrismaClient, context: AuthContext, confirmation: AccountConfirmation, action: GoogleAccountAction,
 ) {
   const passwordHash = typeof confirmation === "string" ? await confirmCurrentPassword(db, context, confirmation) : undefined;
-  return async (tx: Prisma.TransactionClient) => {
-    await lockAuthenticatedAccount(tx, context, passwordHash);
-    if (typeof confirmation !== "string") {
-      await confirmation.consumeGoogleProof(tx, context, action, confirmation.googleProof);
+  return <T>(work: (tx: Prisma.TransactionClient) => Promise<T>,
+    options?: { isolationLevel?: Prisma.TransactionIsolationLevel; timeout?: number }) => {
+    if (typeof confirmation === "string") {
+      return db.$transaction(async tx => {
+        await lockAuthenticatedAccount(tx, context, passwordHash);
+        return work(tx);
+      }, options);
     }
+    return googleTransaction(db, "invalid_google_grant", async (tx, recordExpiry) => {
+      await lockAuthenticatedAccount(tx, context);
+      await confirmation.consumeGoogleProof(tx, context, action, confirmation.googleProof, recordExpiry);
+      return work(tx);
+    }, options);
   };
 }
 
@@ -90,11 +99,10 @@ export function createAccountLifecycle(db: PrismaClient) {
     },
 
     async replaceRecoveryCodes(context: AuthContext, confirmation: AccountConfirmation) {
-      const confirm = await prepareAccountConfirmation(db, context, confirmation, "recovery_codes");
+      const confirmedTransaction = await prepareAccountConfirmation(db, context, confirmation, "recovery_codes");
       const userId = context.user.id;
       const codes = Array.from({ length: 5 }, freshRecoveryCode);
-      await db.$transaction(async tx => {
-        await confirm(tx);
+      await confirmedTransaction(async tx => {
         await markAccountChanged(tx, userId);
         await tx.accountRecoveryCode.deleteMany({ where: { userId } });
         await tx.accountRecoveryCode.createMany({ data: codes.map(code => ({ userId, codeHash: codeHash(code) })) });
@@ -127,11 +135,10 @@ export function createAccountLifecycle(db: PrismaClient) {
 
     async deleteAccount(context: AuthContext, username: string, confirmation: AccountConfirmation) {
       if (username.trim() !== context.user.username) throw new HttpError(400, "username_confirmation_required");
-      const confirm = await prepareAccountConfirmation(db, context, confirmation, "delete_account");
+      const confirmedTransaction = await prepareAccountConfirmation(db, context, confirmation, "delete_account");
       const userId = context.user.id;
       try {
-        return await db.$transaction(async tx => {
-          await confirm(tx);
+        return await confirmedTransaction(async tx => {
           await removeGoogleLink(tx, userId);
           const memberships = await tx.conversationMember.findMany({
             where: { userId }, select: { conversationId: true, role: true, leftAt: true,

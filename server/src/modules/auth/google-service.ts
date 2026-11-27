@@ -6,6 +6,7 @@ import {
 } from "./account-lifecycle.ts";
 import { lockActiveAccount, markAccountChanged } from "./account-lock.ts";
 import type { GoogleProof, GoogleVerifier } from "./google-verifier.ts";
+import { googleTransaction, type RecordGoogleExpiry } from "./google-transaction.ts";
 import { hashPassword } from "./passwords.ts";
 import {
   cleanDisplayName, cleanUsername, confirmCurrentPassword, createSession, createToken, HttpError, tokenDigest,
@@ -22,9 +23,13 @@ type GoogleContinueResult =
 
 type LimitKnownAccount = (username: string) => Promise<void>;
 
+function proofExpiry(proof: GoogleProof) {
+  return new Date((proof.authenticatedAt + PROOF_WINDOW_SECONDS) * 1000);
+}
+
 export async function claimGoogleEvent(tx: Prisma.TransactionClient, proof: GoogleProof) {
   const { projectId, subject, firebaseUid, authenticatedAt } = proof;
-  const expiresAt = new Date((authenticatedAt + PROOF_WINDOW_SECONDS) * 1000);
+  const expiresAt = proofExpiry(proof);
   if (expiresAt <= new Date()) throw new HttpError(401, "invalid_google_proof");
   const eventHash = tokenDigest(JSON.stringify([projectId, subject, firebaseUid, authenticatedAt]));
   const [claim] = await tx.$queryRaw<Array<{ unexpired: boolean }>>`
@@ -86,7 +91,8 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       validateDevice(device);
       const proof = await verifier.verify(idToken);
       const identityKey = { projectId: proof.projectId, subject: proof.subject };
-      return db.$transaction(async tx => {
+      return googleTransaction(db, "invalid_google_proof", async (tx, recordExpiry) => {
+        recordExpiry(proofExpiry(proof));
         const where = { projectId_subject: identityKey };
         const linked = await tx.googleIdentity.findUnique({ where, select: { userId: true } });
         if (linked) {
@@ -117,10 +123,11 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       const username = cleanUsername(rawUsername);
       const displayName = cleanDisplayName(rawDisplayName ?? username);
       try {
-        return await db.$transaction(async tx => {
+        return await googleTransaction(db, "invalid_google_grant", async (tx, recordExpiry) => {
           const where = { grantHash, purpose: "signup" as const, expiresAt: { gt: new Date() } };
           const grant = await tx.googleAuthGrant.findFirst({ where });
           if (!grant?.platform || !grant.deviceName) throw new HttpError(401, "invalid_google_grant");
+          recordExpiry(grant.expiresAt);
 
           const identityKey = { projectId: grant.projectId, subject: grant.subject };
           await lockGoogleIdentity(tx, identityKey);
@@ -160,7 +167,8 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       requireEnrollment();
       const passwordHash = await confirmCurrentPassword(db, context, currentPassword);
       const proof = await verifier.verify(idToken);
-      await db.$transaction(async tx => {
+      await googleTransaction(db, "invalid_google_proof", async (tx, recordExpiry) => {
+        recordExpiry(proofExpiry(proof));
         const userId = context.user.id;
         const identityKey = { projectId: proof.projectId, subject: proof.subject };
         await lockAuthenticatedAccount(tx, context, passwordHash);
@@ -184,7 +192,8 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       });
       if (!linked || linked.user.deletedAt !== null) throw new HttpError(401, "invalid_google_proof");
       await limitAccount?.(linked.user.username);
-      return db.$transaction(async tx => {
+      return googleTransaction(db, "invalid_google_proof", async (tx, recordExpiry) => {
+        recordExpiry(proofExpiry(proof));
         if (!await lockActiveAccount(tx, linked.userId)) throw new HttpError(401, "invalid_google_proof");
         const current = await tx.googleIdentity.findUnique({ where, select: { userId: true } });
         if (current?.userId !== linked.userId) throw new HttpError(401, "invalid_google_proof");
@@ -204,7 +213,7 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       const purpose = "password_reset" as const;
       const pending = await db.googleAuthGrant.findFirst({
         where: { grantHash, purpose, expiresAt: { gt: new Date() } },
-        select: { userId: true, projectId: true, subject: true, user: { select: { username: true, deletedAt: true } } },
+        select: { userId: true, projectId: true, subject: true, expiresAt: true, user: { select: { username: true, deletedAt: true } } },
       });
       if (!pending?.userId || !pending.user || pending.user.deletedAt !== null) {
         throw new HttpError(401, "invalid_google_grant");
@@ -212,7 +221,8 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       await limitAccount?.(pending.user.username);
       const { userId, projectId, subject } = pending;
       const passwordHash = await hashPassword(newPassword);
-      await db.$transaction(async tx => {
+      await googleTransaction(db, "invalid_google_grant", async (tx, recordExpiry) => {
+        recordExpiry(pending.expiresAt);
         if (!await lockActiveAccount(tx, userId)) throw new HttpError(401, "invalid_google_grant");
         const identity = await findGoogleIdentity(tx, userId);
         if (identity?.projectId !== projectId || identity.subject !== subject) {
@@ -227,7 +237,8 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
     async confirm(context: AuthContext, action: GoogleAccountAction, idToken: string) {
       requireGoogleAuth();
       const proof = await verifier.verify(idToken);
-      return db.$transaction(async tx => {
+      return googleTransaction(db, "invalid_google_proof", async (tx, recordExpiry) => {
+        recordExpiry(proofExpiry(proof));
         await lockAuthenticatedAccount(tx, context);
         const userId = context.user.id;
         const identity = await findGoogleIdentity(tx, userId);
@@ -243,13 +254,18 @@ export function createGoogleAuthService(db: PrismaClient, verifier: GoogleVerifi
       });
     },
 
-    async consumeActionProof(tx: Prisma.TransactionClient, context: AuthContext, action: GoogleAccountAction, googleProof: string) {
+    async consumeActionProof(tx: Prisma.TransactionClient, context: AuthContext, action: GoogleAccountAction,
+      googleProof: string, recordExpiry: RecordGoogleExpiry) {
       requireGoogleAuth();
       const grantHash = googleGrantDigest(googleProof);
       const userId = context.user.id;
       const identity = await findGoogleIdentity(tx, userId);
       if (!identity) throw new HttpError(401, "invalid_google_grant");
-      await consumeGoogleGrant(tx, { ...identity, grantHash, purpose: action, userId, sessionId: context.sessionId });
+      const scope = { ...identity, grantHash, purpose: action, userId, sessionId: context.sessionId };
+      const grant = await tx.googleAuthGrant.findFirst({ where: scope, select: { expiresAt: true } });
+      if (!grant) throw new HttpError(401, "invalid_google_grant");
+      recordExpiry(grant.expiresAt);
+      await consumeGoogleGrant(tx, scope);
     },
 
     async unlink(context: AuthContext, currentPassword: string) {

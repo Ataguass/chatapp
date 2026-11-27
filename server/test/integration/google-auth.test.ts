@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import test, { after } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import express, { type ErrorRequestHandler } from "express";
 import { Redis } from "ioredis";
 import type { AuthSessionResponse, GoogleSignupGrantResponse } from "@messaging/contracts";
@@ -53,6 +53,7 @@ const controls = {
 };
 
 const app = express();
+const unexpectedGoogleErrors: string[] = [];
 const google = createGoogleAuthService(db, verifier, "enabled");
 app.use(express.json({ limit: "16kb", strict: true }));
 app.use("/v1/auth", createAuthRouter(auth, { ...controls, google }, createGoogleRouter(auth, google, controls)));
@@ -87,7 +88,10 @@ app.use("/runtime-disabled", createApp(async () => true, () => {}, runtimeServic
 app.use((_req, res) => { res.status(404).json({ error: "not_found" }); });
 const handleError: ErrorRequestHandler = (error, _req, res, next) => {
   if (error instanceof HttpError) res.status(error.status).json({ error: error.code });
-  else next(error);
+  else {
+    if (error instanceof Prisma.PrismaClientKnownRequestError) unexpectedGoogleErrors.push(error.code);
+    next(error);
+  }
 };
 app.use(handleError);
 const server = createServer(app);
@@ -570,6 +574,46 @@ async function waitForDatabaseExpiry(expiresAt: Date) {
   } while (performance.now() < deadline);
   assert.fail(`PostgreSQL clock ${databaseTime} did not reach the Google expiry ${expiresAt.getTime()}`);
 }
+
+test("Google replay-claim and signup-grant contention return a retryable response without spending the proof", async () => {
+  const proof = freshProof();
+  const actor = await googleOnly(proof, "_blocked_claim");
+  const replay = laterEvent(proof, 1);
+  const eventHash = createHash("sha256").update(JSON.stringify([
+    replay.projectId, replay.subject, replay.firebaseUid, replay.authenticatedAt,
+  ])).digest("hex");
+  const grant = await signupGrant();
+  const grantHash = createHash("sha256").update(grant.signupGrant).digest("hex");
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const blocker = db.$transaction(async tx => {
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`INSERT INTO google_auth_events (event_hash, expires_at)
+      VALUES (${eventHash}::char(64), clock_timestamp() + interval '3 minutes') RETURNING pg_backend_pid() AS pid`;
+    await tx.$queryRaw`SELECT grant_hash FROM google_auth_grants WHERE grant_hash = ${grantHash}::char(64) FOR UPDATE`;
+    locked.resolve(pid);
+    await release.promise;
+    // Model a conflicting, uncommitted replay marker that is discarded by its writer.
+    await tx.googleAuthEvent.delete({ where: { eventHash } });
+  }, { timeout: 12_000 });
+
+  const pid = await Promise.race([locked.promise, blocker.then(() => assert.fail("Expected the database blocker"))]);
+  const responses = Promise.all([continueWith(replay), signup(grant.signupGrant, "_blocked_signup")]);
+  let finishedWhileLocked: boolean;
+  try {
+    await waitForLockWaiters(pid, 2);
+    finishedWhileLocked = await Promise.race([responses.then(() => true), delay(5_500, false, { ref: false })]);
+  } finally {
+    release.resolve();
+    await blocker;
+  }
+  const attempts = await responses;
+  assert.deepEqual(attempts.map(response => response.status), [503, 503],
+    `Prisma error codes in fixture: ${unexpectedGoogleErrors.join(", ")}`);
+  assert.ok(finishedWhileLocked, "Expected the requests to finish before the held locks were released");
+  for (const response of attempts) assert.deepEqual(await payload(response, 503), { error: "auth_temporarily_unavailable" });
+  assert.equal(await db.userSession.count({ where: { userId: actor.user.id } }), 1);
+  await payload<AuthSessionResponse>(await continueWith(replay), 200);
+  await payload<AuthSessionResponse>(await signup(grant.signupGrant, "_blocked_signup"), 201);
+});
 
 async function queueAccountMutationBeforeDeletion(actor: AuthSessionResponse, mutate: () => Promise<Response>) {
   deletedUsers.add(actor.user.id);
