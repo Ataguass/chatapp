@@ -8,7 +8,11 @@ import { NativeApi } from "../test/helpers/native-client.ts";
 
 if (process.env.CHATAPP_DISPOSABLE_LOAD !== "1") throw new Error("Use a dedicated disposable database and API");
 const origin = process.env.CHATAPP_LOAD_ORIGIN ?? "http://api:4080";
-const size = [8, 24, 48];
+const secondOrigin = process.env.CHATAPP_LOAD_SECOND_ORIGIN;
+const size = (process.env.CHATAPP_LOAD_STAGES ?? "8,24,48").split(",").map(Number);
+if (!size.every(count => [8, 24, 48, 64, 100].includes(count))) throw new Error("Use stages 8, 24, 48, 64 or 100");
+const total = Math.max(...size);
+if (total > 80 && !secondOrigin) throw new Error("Use a second network source for the 100-client stage");
 const durationMs = 8_000;
 const db = new PrismaClient({ datasourceUrl: readConnection(process.env, "DATABASE_URL") });
 const auth = createAuthService(db);
@@ -24,13 +28,15 @@ function summarize(samples: number[], failures: number, seconds: number) {
 
 try {
   const prefix = "bench_" + randomUUID().replaceAll("-", "").slice(0, 10);
-  for (let batch = 0; batch < 48; batch += 6) {
-    await Promise.all(Array.from({ length: 6 }, async (_, n) => {
-      const client = new NativeApi(origin);
+  for (let batch = 0; batch < total; batch += 6) {
+    const registered = await Promise.all(Array.from({ length: Math.min(6, total - batch) }, async (_, n) => {
+      const index = batch + n;
+      const client = new NativeApi(index >= 50 && secondOrigin ? secondOrigin : origin);
       client.session = await auth.register({ username: prefix + "_" + (batch + n), displayName: "Synthetic load user",
         password: "disposable and isolated benchmark password", platform: "android", deviceName: "Load client" });
-      clients.push(client);
+      return client;
     }));
+    clients.push(...registered);
   }
   const [owner, ...members] = clients.map(client => client.session!.user.id);
   const group = await createConversationService(db).createGroup(owner, "Disposable load group", members);
@@ -48,15 +54,19 @@ try {
 
       console.log(JSON.stringify({ stage: count, state: "running" }));
       const http: number[] = [], websocket: number[] = [];
-      let httpErrors = 0, websocketErrors = 0, peakConnections = 0;
+      let httpErrors = 0, websocketErrors = 0, peakConnections = 0, peakLockWaiters = 0, lockSamples = 0, pgSamples = 0;
       const start = performance.now();
       const monitor = (async () => {
         while (performance.now() - start < durationMs) {
-          const [row] = await db.$queryRaw<{ connections: number }[]>`
-            SELECT count(*)::int AS connections FROM pg_stat_activity WHERE datname = current_database()
+          const [row] = await db.$queryRaw<{ connections: number; lock_waiters: number }[]>`
+            SELECT count(*)::int AS connections, count(*) FILTER (WHERE wait_event_type = 'Lock')::int AS lock_waiters
+            FROM pg_stat_activity WHERE datname = current_database()
               AND backend_type = 'client backend' AND usename = 'chatapp_runtime'`;
           peakConnections = Math.max(peakConnections, row.connections);
-          await pause(500);
+          peakLockWaiters = Math.max(peakLockWaiters, row.lock_waiters);
+          if (row.lock_waiters) lockSamples++;
+          pgSamples++;
+          await pause(100);
         }
       })();
 
@@ -82,6 +92,7 @@ try {
       await monitor;
       const seconds = (performance.now() - start) / 1000;
       console.log(JSON.stringify({ stage: count, seconds: Number(seconds.toFixed(2)), peakRuntimeDbConnections: peakConnections,
+        peakLockWaiters, lockSamples, pgSamples,
         http: summarize(http, httpErrors, seconds), socketIo: summarize(websocket, websocketErrors, seconds) }));
     } finally {
       await Promise.all(sockets.map(socket => { const closed = socket.closed(); socket.close(); return closed; }));

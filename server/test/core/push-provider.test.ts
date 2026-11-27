@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { PrismaClient } from "@prisma/client";
 import { createNotificationService } from "../../src/modules/notifications/service.ts";
+import { requireSeparateFirebasePrincipals } from "../../src/infrastructure/firebase-credentials.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "chatapp-push-test-"));
 const accountFile = join(directory, "account.json");
@@ -83,4 +84,29 @@ test("configured FCM credentials do not enable provider traffic by default", asy
   assert.equal(client.service.enabled, false);
   assert.equal((await client.send()).status, "permanent");
   assert.equal(client.tokens(), 0);
+});
+
+test("concurrent FCM sends share an OAuth bearer and replacement IDs without forwarding private data", async () => {
+  const client = provider([response(200), response(200), response(408)]);
+  const messageId = randomUUID(), conversationId = randomUUID();
+  const send = () => client.service.send("synthetic-device-token", { type: "message", messageId, conversationId,
+    content: "private fixture text", name: "private fixture author" }, new AbortController().signal, client.expiresAt);
+  assert.deepEqual(await Promise.all([send(), send()]), [{ status: "sent" }, { status: "sent" }]);
+  assert.equal(client.tokens(), 1);
+  assert.equal((await send()).status, "retry");
+  for (const request of client.requests) {
+    const { message } = JSON.parse(String(request.body));
+    assert.deepEqual(message.data, { type: "message", conversationId, messageId });
+    assert.equal(message.android.notification.tag, messageId);
+    assert.equal(message.webpush.notification.tag, messageId);
+    assert.equal(message.notification.body, "Open Chatapp to view your message");
+  }
+});
+
+test("Firebase credential isolation compares principals even if their files are different", () => {
+  const copy = join(directory, "copy.json"), viewer = join(directory, "viewer.json");
+  writeFileSync(copy, JSON.stringify({ client_email: "Sender@example.test" }));
+  writeFileSync(viewer, JSON.stringify({ client_email: "identity@example.test" }));
+  assert.throws(() => requireSeparateFirebasePrincipals(copy, accountFile), /different service accounts/);
+  assert.doesNotThrow(() => requireSeparateFirebasePrincipals(viewer, accountFile));
 });

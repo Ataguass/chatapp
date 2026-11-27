@@ -317,7 +317,7 @@ socket.emit("conversation:join", { conversationId }, result => {
 | `group:role_changed` | Server → group members | `{ conversationId, userId, role }` |
 | `group:updated` | Server → group members | `{ conversation }` |
 
-Message actions require an authorized joined conversation and are persisted through the same service as REST. Retried sends receive an acknowledgement without broadcasting another `message:new`. Writes validate the current session, membership, and direct-chat block state in the transaction. The socket disconnects when its accepted access credential expires. Call `session:authenticate` with a fresh token from the same session before that deadline. Blocking closes an active direct call and evicts both sides from the conversation room. Use sync and read/delivery APIs after reconnecting, and leave a room when navigating away. Presence assumes one gateway instance.
+Message actions require an authorized joined conversation and are persisted through the same service as REST. Retried sends receive an acknowledgement without broadcasting another `message:new`. Writes validate the current session, membership, and direct-chat block state in the transaction. After a bearer rotation, call `session:authenticate` with the fresh token from the same session to keep receiving authorized room events. The socket disconnects when its accepted access credential expires. Blocking closes an active direct call and evicts both sides from the conversation room. The gateway batches room events, so a write ACK can precede live delivery. Use sync and read/delivery APIs after reconnecting or recovering from a missed event, and leave a room when navigating away. Presence assumes one gateway instance.
 
 ## Stories
 

@@ -105,17 +105,18 @@ export function createNotificationService(db: PrismaClient, config: FcmSettings,
       const remaining = expiresAt - Date.now();
       if (remaining <= 0) return { status: "permanent" };
       const ttl = Math.min(2_419_200, Math.floor(remaining / 1_000));
+      const tag = /^[0-9a-f-]{36}$/i.test(data.messageId ?? "") ? data.messageId : undefined;
       const response = await request(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(config.projectId)}/messages:send`, {
         method: "POST",
         headers: { Authorization: `Bearer ${bearer}`, "Content-Type": "application/json" },
         body: JSON.stringify({ message: {
           token,
           notification: { title: "New message", body: "Open Chatapp to view your message" },
-          data,
-          android: { priority: "high", ttl: `${ttl}s` },
+          data: { type: "message", conversationId: data.conversationId, messageId: data.messageId },
+          android: { priority: "high", ttl: `${ttl}s`, ...(tag ? { notification: { tag } } : {}) },
           apns: { headers: { "apns-priority": "10", "apns-expiration": String(Math.floor(expiresAt / 1_000)) },
             payload: { aps: { sound: "default" } } },
-          webpush: { headers: { Urgency: "high", TTL: String(ttl) } },
+          webpush: { headers: { Urgency: "high", TTL: String(ttl) }, ...(tag ? { notification: { tag } } : {}) },
         } }),
         signal: AbortSignal.any([stop, AbortSignal.timeout(Math.min(10_000, remaining))]),
       });
@@ -134,7 +135,9 @@ export function createNotificationService(db: PrismaClient, config: FcmSettings,
       }
       if (response.status === 403 || (response.status === 404 && !codes.includes("UNREGISTERED"))) return credentialFailure();
       log("push.delivery_failed", { status: response.status });
-      if (response.status === 429 || response.status >= 500) return { status: "retry", delayMs: retryDelay(response) };
+      if (response.status === 408 || response.status === 429 || response.status >= 500) {
+        return { status: "retry", delayMs: retryDelay(response) };
+      }
       return { status: "permanent" };
     }
     return credentialFailure();

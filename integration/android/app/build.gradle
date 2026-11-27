@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+}
+
+def firebaseConfig = new Properties()
+def localConfig = rootProject.file('firebase.properties')
+if (localConfig.exists()) localConfig.withInputStream { firebaseConfig.load(it) }
+def value = { name, fallback -> providers.gradleProperty(name).orElse(firebaseConfig.getProperty(name, fallback)).get() }
+def literal = { raw -> groovy.json.JsonOutput.toJson(raw) }
+
+android {
+    namespace 'dev.chatapp.integration'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'dev.chatapp.integration'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        buildConfigField 'String', 'API_ORIGIN', literal(value('chatappUrl', 'https://api.chatapp.invalid'))
+        buildConfigField 'String', 'FIREBASE_API_KEY', literal(value('firebaseApiKey', ''))
+        buildConfigField 'String', 'FIREBASE_APP_ID', literal(value('firebaseAppId', ''))
+        buildConfigField 'String', 'FIREBASE_PROJECT', literal(value('firebaseProject', 'chatapp-ataguas'))
+        buildConfigField 'String', 'FIREBASE_SENDER_ID', literal(value('firebaseSenderId', ''))
+        buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', literal(value('googleWebClientId', ''))
+    }
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation platform('com.google.firebase:firebase-bom:34.0.0')
+    implementation 'com.google.firebase:firebase-auth'
+    implementation 'com.google.firebase:firebase-messaging'
+    implementation 'androidx.credentials:credentials:1.5.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+}

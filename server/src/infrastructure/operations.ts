@@ -2,6 +2,7 @@ import { readFile, statfs } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { PrismaClient } from "@prisma/client";
 import type { Logger } from "./log.ts";
+import type { PerformanceProfile } from "./performance.ts";
 
 const bounds = [5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000];
 type Latency = { count: number; sum: number; buckets: number[] };
@@ -13,6 +14,7 @@ type Sources = {
   mediaPath: string;
   diskReserve: number;
   backupSuccessFile?: string;
+  profile?: PerformanceProfile;
 };
 
 export function createOperations(write: Logger) {
@@ -76,6 +78,14 @@ export function createOperations(write: Logger) {
       return cached;
     }
     const server = createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/performance" && source.profile) {
+        const sample = source.profile.take();
+        void source.db.$metrics.json().then(engine => {
+          res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" })
+            .end(JSON.stringify({ ...sample, engine }));
+        }, () => res.writeHead(503).end());
+        return;
+      }
       if (req.method !== "GET" || req.url !== "/metrics") { res.writeHead(404).end(); return; }
       const result = Date.now() - refreshed < 5_000 ? Promise.resolve(cached) :
         scraping ??= sample().finally(() => { scraping = undefined; });

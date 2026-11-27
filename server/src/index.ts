@@ -4,6 +4,8 @@ import { settings } from "./config/settings.ts";
 import { log as writeLog } from "./infrastructure/log.ts";
 import { createAbuseLimits } from "./infrastructure/abuse-limits.ts";
 import { createOperations } from "./infrastructure/operations.ts";
+import { createPerformanceProfile } from "./infrastructure/performance.ts";
+import { requireSeparateFirebasePrincipals } from "./infrastructure/firebase-credentials.ts";
 import { openServices } from "./infrastructure/services.ts";
 import { createAuthService } from "./modules/auth/service.ts";
 import { createSessionCleanup } from "./modules/auth/session-cleanup.ts";
@@ -30,13 +32,17 @@ import { createAdminService, systemAdminIds } from "./modules/admin/service.ts";
 
 function start() {
   const config = settings(process.env);
+  const profile = config.profileEnabled ? createPerformanceProfile() : undefined;
   const operations = createOperations(writeLog);
   const log = operations.log;
   const ice = readIceSettings(process.env);
   const adminIds = systemAdminIds(process.env.SYSTEM_ADMIN_USER_IDS);
+  if (config.googleAuth.mode !== "disabled" && config.fcmDeliveryEnabled && config.fcmServiceAccountFile) {
+    requireSeparateFirebasePrincipals(config.googleAuth.credentialsFile, config.fcmServiceAccountFile);
+  }
   const googleVerifier = config.googleAuth.mode === "disabled" ? undefined :
     createFirebaseGoogleVerifier(config.googleAuth.projectId, config.googleAuth.credentialsFile);
-  const services = openServices(config, log);
+  const services = openServices(config, log, profile);
   const abuse = createAbuseLimits(services.redis);
   const auth = createAuthService(services.db);
   const sessionCleanup = createSessionCleanup(services.db, log);
@@ -48,7 +54,7 @@ function start() {
     serviceAccountFile: config.fcmServiceAccountFile,
   }, log);
   const pushWorker = notifications.enabled ? createPushWorker(services.db, notifications.send, log) : undefined;
-  const messages = createMessageService(services.db, notifications.enabled ? enqueueMessagePush : undefined);
+  const messages = createMessageService(services.db, notifications.enabled ? enqueueMessagePush : undefined, profile);
   const media = createPrivateMedia(config.mediaStoragePath, config.mediaLimits, () => services.db.mediaPolicy.findMany(), {
     ...config.mediaCapacity,
     async usageBytes(userId) {
@@ -128,20 +134,21 @@ function start() {
   const server = createServer(app);
   server.headersTimeout = 10000;
   server.requestTimeout = 30000;
-  const gateway = createRealtimeGateway(server, { auth, messages, presence, callHistory, abuse,
+  const gateway = createRealtimeGateway(server, { auth, messages, presence, callHistory, abuse, profile,
     trustedProxyIps: config.trustedProxyIps }, config.socketAllowedOrigins, log);
   realtime = gateway;
   const ops = config.opsPort ? operations.listen(config.opsPort, {
     ready: services.ready, dependencyStatus: services.dependencyStatus,
     sockets: () => ({ authenticated: gateway.sockets.sockets.size, transport: gateway.engine.clientsCount }),
     db: services.db, mediaPath: config.mediaStoragePath, diskReserve: config.mediaCapacity.reserveBytes,
-    backupSuccessFile: config.backupSuccessFile,
+    backupSuccessFile: config.backupSuccessFile, profile,
   }) : undefined;
   let stopping = false;
   function stop(reason: string, exitCode = 0) {
     if (stopping) return;
     stopping = true;
     services.drain();
+    profile?.close();
     ops?.close();
     log("server.stopping", { reason });
     const hardDeadline = setTimeout(() => process.exit(1), 10000);

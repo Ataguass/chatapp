@@ -1,5 +1,37 @@
 # Deploying Chatapp
 
+## Phase 3 provider verification and rollback
+
+Phase 3 uses the Phase 2 database schema. Keep one API replica, the existing PostgreSQL runtime role, the existing private media volume, and the Phase 2 Caddy ingress. On an approved rollout, take the encrypted stopped-writer backup and verify the backup marker before replacing the API. Run the usual migration and readiness checks, then check an existing bearer session, a password sign-in, Socket.IO replay via sync, a private attachment, and n8n and Hermes health. Leave `FCM_DELIVERY_ENABLED=false` in production until the provider and physical-device checks pass and deployment is approved.
+
+### Staging Firebase configuration
+
+1. Use an isolated Chatapp database, Redis instance and HTTPS origin with synthetic accounts. Use `chatapp-ataguas` only with project authorization. Enable Firebase Authentication's Google provider and the Firebase Cloud Messaging API for the selected test project. Register the staging Web client and the test Android package as needed. [Firebase Google sign-in](https://firebase.google.com/docs/auth/android/google-signin) · [FCM HTTP v1 setup](https://firebase.google.com/docs/cloud-messaging/send/v1-api)
+2. Provision a dedicated Firebase Authentication Viewer (`roles/firebaseauth.viewer`) principal for identity verification. Revocation checks use `firebaseauth.users.get`. Give a separate sender principal `cloudmessaging.messages.create` on the FCM project. The predefined Firebase Cloud Messaging API Admin role (`roles/firebasecloudmessaging.admin`) includes that permission. Use a send-only custom role where available. [Firebase Authentication permissions](https://docs.cloud.google.com/iam/docs/roles-permissions/firebaseauth) · [FCM IAM permissions](https://docs.cloud.google.com/iam/docs/roles-permissions/firebasecloudmessaging)
+3. Store the JSON files outside Git with host permissions that allow API UID 1000 to read them. Protect the parent directory and mount each file read-only. Use the existing Google-only mount while push is disabled, or explicitly add [the combined Firebase override](../infrastructure/docker-compose.firebase.example.yml) to the staging Compose command. Set `CHATAPP_GOOGLE_IDENTITY_HOST_FILE`, `CHATAPP_FCM_SENDER_HOST_FILE`, `GOOGLE_AUTH_PROJECT_ID` and `FCM_PROJECT_ID` to the staging values. Keep credentials, identity tokens, refresh grants and FCM registration tokens out of logs and support transcripts. Startup rejects two active credentials with the same service-account principal.
+4. Start in `GOOGLE_AUTH_MODE=existing`. Verify passwords, prior sessions and linked sign-in. Use `enabled` on isolated staging to enroll fixture accounts and verify explicit linking with the current password, unlinking, linked-account recovery, and rejection of a revoked proof. Return to `existing` to close enrollment while retaining linked sign-in and recovery. Use fresh Google authentication events for proof exchanges.
+5. Enable `FCM_DELIVERY_ENABLED=true` only on the isolated verification instance. Follow the [Android integration matrix](../integration/android/README.md#live-provider-setup), including at least one physical device. Save aggregate results and timestamps. Turn staging delivery off after the test run and keep the production setting disabled until approval.
+
+Use the staging project's own release directory, Compose secrets and volumes. After preparing its PostgreSQL roles and running migrations, validate and start the provider-enabled staging services with the same Compose files on each recreation.
+
+```bash
+compose=(docker compose --env-file .env.staging -p chatapp-staging
+  -f docker-compose.yml -f docker-compose.beta.yml
+  -f infrastructure/docker-compose.firebase.example.yml)
+"${compose[@]}" config --quiet
+"${compose[@]}" up -d --no-build --wait api web
+```
+
+### Performance canary and rollback
+
+Keep Prisma's existing eight-slot production pool for the initial rollout. For a bounded canary, enable `CHATAPP_PROFILE=true`, collect snapshots from `http://127.0.0.1:4081/performance` inside the API container, and disable the flag after sampling. The private endpoint resets its app-side timings on each sample. Prisma histograms are cumulative and require counter deltas between snapshots. Compare HTTP latency, Socket.IO ACKs, peak database lock waits, event-loop lag and API resource use with the local benchmark and the host baseline. Keep the diagnostics listener off the proxy and unpublished. The pool counters use the deprecated Prisma 6 metrics preview, which must be revisited on a major Prisma upgrade. [Prisma 6 metrics](https://www.prisma.io/docs/orm/v6/prisma-client/observability-and-logging/metrics)
+
+To roll back application behavior, stop the candidate API and restart the preserved Phase 2 images and Compose settings against the same database and volumes. Use a build supporting `GOOGLE_AUTH_MODE=existing` whenever linked accounts exist. Disable the FCM flag to stop new provider sends while retaining the durable queue. Verify existing sessions, message positions, private downloads and dependency health again. Use the encrypted restore procedure if data recovery is required.
+
+### Future APNs verification
+
+iOS APNs entitlements, signing, App Store distribution and physical-device notification delivery remain future work. The Android and backend verification in this phase requires no Apple Developer membership.
+
 ## Phase 2 native ingress and operations
 
 Use a dedicated DNS name for the native API. Set `CHATAPP_NATIVE_HOST` in Caddy and include [the native site block](../infrastructure/caddy/chatapp-native.caddy). Keep the existing beta site configuration. The native site proxies `/v1/*` and `/socket.io/`, preserves bearer headers, and uses Caddy-managed HTTPS. Keep the API port on host loopback and PostgreSQL and Redis on the Compose network. Validate the combined Caddy configuration before any approved reload. [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)

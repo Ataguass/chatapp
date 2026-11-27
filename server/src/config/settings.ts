@@ -90,6 +90,7 @@ export function settings(env: Environment) {
     host,
     port: integer(env, "API_PORT", 4080, 1, 65535),
     opsPort: integer(env, "OPS_PORT", 4081, 0, 65535),
+    profileEnabled: env.CHATAPP_PROFILE === "true",
     backupSuccessFile: env.BACKUP_SUCCESS_FILE ? resolve(env.BACKUP_SUCCESS_FILE) : undefined,
     deadline: integer(env, "HEALTH_TIMEOUT_MS", 1500, 50, 10000),
     maxGroupMembers: integer(env, "MAX_GROUP_MEMBERS", 100, 2, 500),

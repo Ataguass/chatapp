@@ -87,7 +87,7 @@ async function actor() {
   const username = "it_" + randomUUID().replaceAll("-", "").slice(0, 20);
   const session = await auth.register({ username, password, displayName: username, platform: "web", deviceName: "Integration" });
   actors.push(session.user.id);
-  return { id: session.user.id, username, token: session.accessToken };
+  return { id: session.user.id, username, token: session.accessToken, refreshToken: session.refreshToken };
 }
 
 function request(path: string, token: string, init: RequestInit = {}) {
@@ -516,6 +516,41 @@ test("a socket join waiting behind membership removal cannot replenish the revok
   assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${group.id}`), false);
 });
 
+test("queued broadcasts skip a removed member and deliver both messages in order to an active member", { timeout: 10_000 }, async t => {
+  const owner = await actor(), removed = await actor(), active = await actor();
+  const group = await conversations.createGroup(owner.id, "Broadcast ordering", [removed.id, active.id]);
+  const removedSocket = await connect(removed.token), activeSocket = await connect(active.token);
+  t.after(removedSocket.close);
+  t.after(activeSocket.close);
+  for (const socket of [removedSocket, activeSocket]) {
+    assert.equal((await socket.ack("conversation:join", { conversationId: group.id })).ok, true);
+  }
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const removal = db.$transaction(async tx => {
+    await tx.conversationMember.update({
+      where: { conversationId_userId: { conversationId: group.id, userId: removed.id } },
+      data: { leftAt: new Date() },
+    });
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  });
+  const pid = await locked.promise;
+  try {
+    for (const content of ["Queued first", "Queued second"]) {
+      const response = await request(`/conversations/${group.id}/messages`, owner.token,
+        json("POST", { content, clientMessageId: randomUUID() }));
+      await payload(response, 201);
+    }
+    await waitForLockHeldBy(pid);
+  } finally { release.resolve(); }
+  await removal;
+  const first = await activeSocket.event("message:new");
+  const second = await activeSocket.event("message:new");
+  assert.deepEqual([first.content, second.content], ["Queued first", "Queued second"]);
+  await assert.rejects(removedSocket.event("message:new"), /Timed out waiting/);
+});
+
 test("leaving a room cancels an in-flight join and allows a later explicit join", { timeout: 10_000 }, async t => {
   const owner = await actor(), member = await actor();
   const group = await conversations.createGroup(owner.id, "Join ordering", [member.id]);
@@ -632,6 +667,23 @@ test("committed REST messages still reach authorized Socket.IO recipients", asyn
   const sent = await payload(await request(`/conversations/${id}/messages`, sender.token,
     json("POST", { clientMessageId: randomUUID(), content: "Live delivery" })), 201);
   assert.equal((await socket.event("message:new")).id, sent.id);
+});
+
+test("room fanout serves the new bearer and excludes a socket with the rotated bearer", { timeout: 10_000 }, async t => {
+  const sender = await actor(), peer = await actor();
+  const { conversation: { id } } = await conversations.openDirect(sender.id, { userId: peer.id });
+  const oldSocket = await connect(peer.token);
+  t.after(oldSocket.close);
+  assert.equal((await oldSocket.ack("conversation:join", { conversationId: id })).ok, true);
+
+  const rotated = await auth.refresh(peer.refreshToken);
+  const currentSocket = await connect(rotated.accessToken);
+  t.after(currentSocket.close);
+  assert.equal((await currentSocket.ack("conversation:join", { conversationId: id })).ok, true);
+  const sent = await payload(await request(`/conversations/${id}/messages`, sender.token,
+    json("POST", { clientMessageId: randomUUID(), content: "Current bearer only" })), 201);
+  assert.equal((await currentSocket.event("message:new")).id, sent.id);
+  await assert.rejects(oldSocket.event("message:new"), /Timed out waiting/);
 });
 
 test("authenticated direct call events persist call history and blocking ends the selected call", async t => {

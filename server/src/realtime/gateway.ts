@@ -7,13 +7,14 @@ import type { MessageService } from "../modules/messages/service.ts";
 import type { Logger } from "../infrastructure/log.ts";
 import { socketAction, socketSource, type AbuseLimiter } from "../infrastructure/abuse-limits.ts";
 import { isDependencyFailure } from "../infrastructure/dependency-failure.ts";
+import type { PerformanceProfile } from "../infrastructure/performance.ts";
 import type { PresenceService } from "../modules/users/presence.ts";
 import type { CallHistory } from "../modules/calls/history.ts";
 import { createCallSignaling } from "./calls.ts";
 
 type SocketServices = { auth: AuthService & Pick<ReturnType<typeof createAuthService>, "checkSession">;
   messages: MessageService; presence?: PresenceService; callHistory?: CallHistory;
-  abuse?: AbuseLimiter; trustedProxyIps?: readonly string[] };
+  abuse?: AbuseLimiter; trustedProxyIps?: readonly string[]; profile?: PerformanceProfile };
 type Ack<T = unknown> = (result: { ok: true; data: T } | { ok: false; error: string }) => void;
 type ClientSocket = Socket & {
   data: { userId?: string; sessionId?: string; deviceId?: string; context?: AuthContext;
@@ -68,6 +69,11 @@ export function createRealtimeGateway(
       }, () => callback("temporarily_unavailable", false));
     },
   });
+  type RoomEvent = { event: string; payload: unknown; excludeSocket?: string; includeUser?: string };
+  type RoomBatch = { events: RoomEvent[]; running: boolean; timer?: ReturnType<typeof setTimeout> };
+  const batches = new Map<string, RoomBatch>();
+  let outstanding = 0;
+  let lastBacklogReport = 0;
   if (services.abuse) io.engine.on("connection", connection => {
     const source = socketSource(connection.request, services.trustedProxyIps ?? []);
     engineConnections.set(source, (engineConnections.get(source) ?? 0) + 1);
@@ -140,22 +146,68 @@ export function createRealtimeGateway(
 
   function authorizeRecipients(conversationId: string, candidates: ClientSocket[], deliver: (socket: ClientSocket) => void) {
     const sockets = candidates.filter(live);
-    const sessions = [...new Set(sockets.map(socket => socket.data.context!.sessionId))];
-    if (!sessions.length) return;
-    void services.messages.withRecipients(conversationId, sessions, allowed => {
+    const hashes = [...new Set(sockets.map(socket => socket.data.context!.accessTokenHash))];
+    if (!hashes.length) return;
+    void services.messages.withRecipients(conversationId, hashes, allowed => {
       for (const socket of sockets) {
-        if (live(socket) && allowed.has(socket.data.context!.sessionId)) deliver(socket);
+        if (live(socket) && allowed.has(socket.data.context!.accessTokenHash)) deliver(socket);
       }
     }).catch(() => log("socket.delivery_failed"));
   }
 
+  function scheduleBatch(conversationId: string, batch: RoomBatch) {
+    if (batch.running || batch.timer) return;
+    batch.timer = setTimeout(() => {
+      batch.timer = undefined;
+      void flushBatch(conversationId, batch);
+    }, 18);
+    batch.timer.unref();
+  }
+
+  async function flushBatch(conversationId: string, batch: RoomBatch) {
+    batch.running = true;
+    const events = batch.events.splice(0, 16);
+    const room = `conversation:${conversationId}`;
+    const explicit = events.flatMap(entry => entry.includeUser ? [entry.includeUser] : []);
+    const sockets = [...new Set([...roomSockets(room), ...userSockets(explicit)])].filter(live);
+    const hashes = [...new Set(sockets.map(socket => socket.data.context!.accessTokenHash))];
+    try {
+      if (hashes.length) await services.messages.withRecipients(conversationId, hashes, allowed => {
+        const active = sockets.filter(socket => live(socket) && allowed.has(socket.data.context!.accessTokenHash));
+        // Socket.IO encodes each event once for this set of currently authorized socket IDs.
+        for (const entry of events) {
+          const recipients = active.filter(socket => socket.id !== entry.excludeSocket &&
+            (socket.rooms.has(room) || socket.data.userId === entry.includeUser)).map(socket => socket.id);
+          if (recipients.length) io.to(recipients).emit(entry.event, entry.payload);
+        }
+      });
+    } catch { log("socket.delivery_failed"); }
+    finally {
+      outstanding -= events.length;
+      batch.running = false;
+      if (batch.events.length) scheduleBatch(conversationId, batch);
+      else batches.delete(conversationId);
+    }
+  }
+
   function publishConversation(conversationId: string, event: string, payload: unknown, excludeSocket?: string, includeUser?: string) {
     conversationId = conversationId.toLowerCase();
-    const room = `conversation:${conversationId}`;
-    const sockets = new Set([...roomSockets(room), ...(includeUser ? userSockets([includeUser]) : [])]);
-    authorizeRecipients(conversationId, [...sockets].filter(socket => socket.id !== excludeSocket), socket => {
-      if (socket.rooms.has(room) || (includeUser && socket.data.userId === includeUser.toLowerCase())) socket.emit(event, payload);
-    });
+    includeUser = includeUser?.toLowerCase();
+    if (!io.sockets.adapter.rooms.has(`conversation:${conversationId}`) && !includeUser) return;
+    const batch = batches.get(conversationId) ?? { events: [], running: false };
+    if (outstanding >= 1024 || batch.events.length >= 128) {
+      // A congested live transport can catch up through the existing durable sync endpoint.
+      const now = Date.now();
+      if (now - lastBacklogReport >= 1_000) {
+        lastBacklogReport = now;
+        log("socket.delivery_backlog_full");
+      }
+      return;
+    }
+    outstanding++;
+    batches.set(conversationId, batch);
+    batch.events.push({ event, payload, excludeSocket, includeUser });
+    scheduleBatch(conversationId, batch);
   }
 
   const calls = createCallSignaling(io, services.messages.callPeer, (raw, conversationId, work) => {
@@ -251,7 +303,9 @@ export function createRealtimeGateway(
       }
       if (pendingBudgets >= 8) return limited();
       pendingBudgets++;
+      const started = services.profile && performance.now();
       void services.abuse("user", userId, socketAction(packet[0])).then(retry => {
+        if (started !== undefined) services.profile!.record("socket.budget", performance.now() - started);
         if (retry) limited();
         else next();
       }, () => acknowledge(packet.at(-1), { ok: false, error: "temporarily_unavailable" }))
@@ -305,6 +359,7 @@ export function createRealtimeGateway(
     });
 
     socket.on("message:send", async (payload: unknown, callback?: unknown) => {
+      const started = services.profile && performance.now();
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
         acknowledge(callback, { ok: false, error: "invalid_request" });
         return;
@@ -331,6 +386,7 @@ export function createRealtimeGateway(
           publishConversation(conversationId, "message:new", result.message satisfies PublicMessage, socket.id);
         }
         const data = { message: result.message, created: result.created };
+        if (started !== undefined) services.profile!.record("socket.send_handler", performance.now() - started);
         socket.emit("message:ack", data);
         acknowledge(callback, { ok: true, data });
       } catch (error) {

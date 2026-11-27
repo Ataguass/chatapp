@@ -225,16 +225,19 @@ export function createAuthService(db: PrismaClient) {
 
     async authenticate(accessToken: string): Promise<AuthContext> {
       const accessTokenHash = tokenDigest(accessToken);
-      const session = await db.userSession.findUnique({
-        where: { accessTokenHash },
-        include: { device: { include: { user: true } } },
-      });
-      const now = new Date();
-      if (!session || session.revokedAt || session.accessExpiresAt <= now || session.expiresAt <= now || session.device.user.deletedAt) {
-        throw new HttpError(401, "unauthorized");
-      }
-      return { sessionId: session.id, deviceId: session.deviceId, user: publicUser(session.device.user),
-        accessTokenHash, accessExpiresAt: Math.min(session.accessExpiresAt.getTime(), session.expiresAt.getTime()) };
+      const [session] = await db.$queryRaw<(Parameters<typeof publicUser>[0] & {
+        sessionId: string; deviceId: string; expiresAt: Date;
+      })[]>`SELECT session.id AS "sessionId", session.device_id AS "deviceId",
+        LEAST(session.access_expires_at, session.expires_at) AS "expiresAt",
+        account.id, account.username, account.display_name AS "displayName", account.avatar_url AS "avatarUrl",
+        account.bio, account.created_at AS "createdAt"
+        FROM user_sessions session JOIN users account ON account.id = session.user_id
+        WHERE session.access_token_hash = ${accessTokenHash}::char(64) AND session.revoked_at IS NULL
+          AND session.access_expires_at > clock_timestamp() AND session.expires_at > clock_timestamp()
+          AND account.deleted_at IS NULL`;
+      if (!session || session.expiresAt.getTime() <= Date.now()) throw new HttpError(401, "unauthorized");
+      return { sessionId: session.sessionId, deviceId: session.deviceId, user: publicUser(session),
+        accessTokenHash, accessExpiresAt: session.expiresAt.getTime() };
     },
 
     async checkSession(context: AuthContext) {

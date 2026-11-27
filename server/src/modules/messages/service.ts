@@ -9,8 +9,9 @@ import type {
   PublicMessage,
 } from "@messaging/contracts";
 import { HttpError, type AuthContext } from "../auth/service.ts";
-import { requireCurrentSession } from "../auth/account-lock.ts";
+import { lockedSession } from "../auth/account-lock.ts";
 import { lockDirectPair } from "../conversations/access-lock.ts";
+import type { PerformanceProfile } from "../../infrastructure/performance.ts";
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const maxMessageLength = 4000;
@@ -125,36 +126,23 @@ async function assertCanSend(db: Prisma.TransactionClient, conversationId: strin
 
 async function reactionSummaries(db: Prisma.TransactionClient, conversationId: string, messageIds: string[], userId: string) {
   if (!messageIds.length) return new Map<string, MessageReactionSummary[]>();
-  const [counts, mine] = await Promise.all([
-    db.messageReaction.groupBy({
-      by: ["messageId", "emoji"],
-      where: { conversationId, messageId: { in: messageIds } },
-      _count: { _all: true },
-    }),
-    db.messageReaction.findMany({
-      where: { conversationId, messageId: { in: messageIds }, userId },
-      select: { messageId: true, emoji: true },
-    }),
-  ]);
-  const mineByMessage = new Map<string, Set<string>>();
-  for (const reaction of mine) {
-    const emojis = mineByMessage.get(reaction.messageId) ?? new Set<string>();
-    emojis.add(reaction.emoji);
-    mineByMessage.set(reaction.messageId, emojis);
-  }
+  const summary = await db.$queryRaw<(MessageReactionSummary & { messageId: string })[]>`
+    SELECT message_id AS "messageId", emoji, count(*)::int AS count, bool_or(user_id = ${userId}::uuid) AS "reactedByMe"
+    FROM message_reactions WHERE conversation_id = ${conversationId}::uuid
+      AND message_id IN (${Prisma.join(messageIds.map(id => Prisma.sql`${id}::uuid`))})
+    GROUP BY message_id, emoji ORDER BY message_id, emoji`;
   const result = new Map<string, MessageReactionSummary[]>();
-  for (const count of counts) {
-    const summaries = result.get(count.messageId) ?? [];
-    summaries.push({ emoji: count.emoji, count: count._count._all,
-      reactedByMe: mineByMessage.get(count.messageId)?.has(count.emoji) ?? false });
-    result.set(count.messageId, summaries);
+  for (const { messageId, ...reaction } of summary) {
+    const reactions = result.get(messageId) ?? [];
+    reactions.push(reaction);
+    result.set(messageId, reactions);
   }
   return result;
 }
 
 async function visibleMessageViews(db: Prisma.TransactionClient, conversationId: string,
-  rows: Prisma.MessageGetPayload<{ include: typeof messageInclude }>[], userId: string) {
-  const ids = rows.flatMap(row => row.replyToMessageId ? [row.id, row.replyToMessageId] : [row.id]);
+  rows: Prisma.MessageGetPayload<{ include: typeof messageInclude }>[], userId: string, knownVisible = false) {
+  const ids = rows.flatMap(row => [knownVisible ? null : row.id, row.replyToMessageId].filter(id => id !== null));
   const [summaries, deletions] = await Promise.all([
     reactionSummaries(db, conversationId, rows.map(row => row.id), userId),
     ids.length ? db.messageDeletion.findMany({ where: { conversationId, userId, messageId: { in: ids } },
@@ -174,24 +162,56 @@ function validateEmoji(emoji: string) {
 }
 
 export function createMessageService(db: PrismaClient,
-  enqueuePush?: (tx: Prisma.TransactionClient, message: { id: string; conversationId: string; senderId: string }) => Promise<unknown>) {
+  enqueuePush?: (tx: Prisma.TransactionClient, message: { id: string; conversationId: string; senderId: string }) => Promise<unknown>,
+  profile?: PerformanceProfile) {
   type MessageInput = { clientMessageId: string; content: string; replyToMessageId?: string | null; forwarded?: boolean };
   type StoredAttachment = Pick<Prisma.AttachmentUncheckedCreateInput,
     "storageKey" | "fileName" | "contentType" | "category" | "sizeBytes" | "sha256">;
+  async function transaction<T>(kind: "access" | "fanout", work: (tx: Prisma.TransactionClient) => Promise<T>) {
+    if (!profile) return db.$transaction(work);
+    const started = performance.now();
+    try {
+      return await db.$transaction(async tx => {
+        const entered = performance.now();
+        profile.record(`${kind}.transaction_begin`, entered - started);
+        try { return await work(tx); }
+        finally { profile.record(`${kind}.transaction_body`, performance.now() - entered); }
+      });
+    } finally { profile.record(`${kind}.transaction_total`, performance.now() - started); }
+  }
+
   async function withAccess<T>(conversationId: string, userId: string, context: AuthContext | undefined,
     work: (tx: Prisma.TransactionClient, direct: DirectPair | null) => Promise<T>, updateMember = false) {
-    return db.$transaction(async tx => {
+    return transaction("access", async tx => {
+      const authStarted = profile && performance.now();
+      if (!uuidPattern.test(conversationId)) throw new HttpError(400, "invalid_conversation_id");
+      const mode = updateMember ? Prisma.sql`FOR NO KEY UPDATE OF member` : Prisma.sql`FOR SHARE OF member`;
       if (context) {
         if (context.user.id !== userId) throw new HttpError(401, "unauthorized");
-        await requireCurrentSession(tx, context);
+        // A group needs account, session and membership locks. Direct chats still acquire
+        // their pair lock before checking membership and both directions of blocking.
+        const [access] = await tx.$queryRaw<{ authenticated: boolean; group_chat: boolean; member: boolean }[]>`
+          ${lockedSession(context)}, group_chat AS MATERIALIZED (
+            SELECT id FROM conversations WHERE id = ${conversationId}::uuid AND type = 'group'
+          ), locked_member AS MATERIALIZED (
+            SELECT member.user_id FROM conversation_members member JOIN group_chat ON group_chat.id = member.conversation_id
+            CROSS JOIN locked_session WHERE member.user_id = ${userId}::uuid AND member.left_at IS NULL ${mode}
+          ) SELECT EXISTS (SELECT 1 FROM locked_session) AS authenticated,
+            EXISTS (SELECT 1 FROM group_chat) AS group_chat, EXISTS (SELECT 1 FROM locked_member) AS member`;
+        if (!access.authenticated || context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
+        if (access.group_chat) {
+          if (!access.member) throw new HttpError(403, "conversation_access_denied");
+          if (authStarted !== undefined) profile!.record("access.authorization", performance.now() - authStarted);
+          return work(tx, null);
+        }
       }
       const direct = await lockConversationAccess(tx, conversationId);
-      // UPDATE/DELETE on membership conflicts with this lock, including account deletion.
-      const member = await tx.$queryRaw<{ id: string }[]>`SELECT user_id AS id FROM conversation_members
-        WHERE conversation_id = ${conversationId}::uuid AND user_id = ${userId}::uuid AND left_at IS NULL ${updateMember ? Prisma.sql`FOR NO KEY UPDATE` : Prisma.sql`FOR SHARE`}`;
+      const member = await tx.$queryRaw<{ id: string }[]>`SELECT user_id AS id FROM conversation_members member
+        WHERE conversation_id = ${conversationId}::uuid AND user_id = ${userId}::uuid AND left_at IS NULL ${mode}`;
       if (!member.length) throw new HttpError(403, "conversation_access_denied");
       if (direct) await assertNotBlocked(tx, direct, userId);
       if (context && context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
+      if (authStarted !== undefined) profile!.record("access.authorization", performance.now() - authStarted);
       return work(tx, direct);
     });
   }
@@ -241,15 +261,17 @@ export function createMessageService(db: PrismaClient,
   return {
     send,
     withAccess,
-    async withRecipients(conversationId: string, sessions: string[], deliver: (allowed: Set<string>) => void) {
-      if (!sessions.length) return;
-      await db.$transaction(async tx => {
+    async withRecipients(conversationId: string, accessTokenHashes: string[], deliver: (allowed: Set<string>) => void) {
+      if (!accessTokenHashes.length) return;
+      const hashes = Prisma.join(accessTokenHashes.map(hash => Prisma.sql`${hash}::char(64)`));
+      await transaction("fanout", async tx => {
+        const started = profile && performance.now();
         await lockConversationAccess(tx, conversationId);
-        const rows = await tx.$queryRaw<{ id: string }[]>`SELECT session.id
+        const rows = await tx.$queryRaw<{ hash: string }[]>`SELECT session.access_token_hash AS hash
           FROM user_sessions session JOIN conversation_members member ON member.user_id = session.user_id
           LEFT JOIN direct_conversations direct ON direct.conversation_id = member.conversation_id
           WHERE member.conversation_id = ${conversationId}::uuid AND member.left_at IS NULL
-            AND session.id IN (${Prisma.join(sessions.map(id => Prisma.sql`${id}::uuid`))})
+            AND session.access_token_hash IN (${hashes})
             AND session.revoked_at IS NULL AND session.expires_at > clock_timestamp()
             AND session.access_expires_at > clock_timestamp()
             AND (direct.conversation_id IS NULL OR NOT EXISTS (
@@ -258,7 +280,12 @@ export function createMessageService(db: PrismaClient,
                 (block.blocker_id = direct.user_two_id AND block.blocked_id = direct.user_one_id)
             ))
           ORDER BY member.user_id, session.id FOR SHARE OF member, session`;
-        deliver(new Set(rows.map(row => row.id)));
+        const authorized = profile && performance.now();
+        deliver(new Set(rows.map(row => row.hash)));
+        if (started !== undefined && authorized !== undefined) {
+          profile!.record("fanout.authorization", authorized - started);
+          profile!.record("fanout.emit", performance.now() - authorized);
+        }
       });
     },
     async authorize(conversationId: string, userId: string) {
@@ -321,7 +348,7 @@ export function createMessageService(db: PrismaClient,
         const page = rows.slice(0, limit);
         const nextCursor = hasMore && page.length ? page[page.length - 1].id : null;
         page.reverse();
-        return { messages: await visibleMessageViews(tx, conversationId, page, userId), nextCursor };
+        return { messages: await visibleMessageViews(tx, conversationId, page, userId, true), nextCursor };
       });
     },
 

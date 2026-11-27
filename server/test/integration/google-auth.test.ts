@@ -248,6 +248,39 @@ test("linking rechecks the Chatapp session after the Firebase request", async ()
   assert.equal(await db.googleIdentity.count({ where: { userId: actor.user.id } }), 0);
 });
 
+test("concurrent authenticated linking requests cannot attach the same Google subject to two accounts", async () => {
+  const one = await passwordUser("_race_one"), two = await passwordUser("_race_two");
+  const proof = freshProof();
+  const both = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let arrived = 0;
+  const link = (session: AuthSessionResponse, authenticatedAt: number) => request("/google/link", "POST", {
+    currentPassword: password,
+    idToken: firebaseToken({ ...proof, authenticatedAt }, async () => {
+      if (++arrived === 2) both.resolve();
+      await release.promise;
+    }),
+  }, session.accessToken);
+  const attempts = [link(one, proof.authenticatedAt), link(two, proof.authenticatedAt - 1)];
+  try { await Promise.race([both.promise, ...attempts.map(pending => pending.then(() => assert.fail("Link completed before barrier")))]); }
+  finally { release.resolve(); }
+  const results = await Promise.all(attempts);
+  assert.deepEqual(results.map(result => result.status).sort(), [204, 409]);
+  const stored = await db.googleIdentity.findUniqueOrThrow({ where: { projectId_subject: { projectId, subject: proof.subject } } });
+  assert.equal(stored.userId, results[0].status === 204 ? one.user.id : two.user.id);
+  assert.equal((await request("/me", "GET", undefined, one.accessToken)).status, 200);
+  assert.equal((await request("/me", "GET", undefined, two.accessToken)).status, 200);
+});
+
+test("a Google-only user cannot unlink the final sign-in method", async () => {
+  const proof = freshProof();
+  const actor = await googleOnly(proof, "_final_method");
+  const denied = await request("/google/link", "DELETE", { currentPassword: password }, actor.accessToken);
+  assert.deepEqual(await payload(denied, 401), { error: "invalid_current_password" });
+  const status = await request("/google/link", "GET", undefined, actor.accessToken);
+  assert.deepEqual(await payload(status, 200), { linked: true, hasPassword: false });
+});
+
 test("refreshing a Firebase token cannot replay the authentication event across operations", async () => {
   const actor = await passwordUser("_replay");
   const proof = freshProof(undefined, 60);
@@ -667,9 +700,7 @@ test("linked sign-in rejects a proof that expires while its replay claim waits o
     await blocker;
   }
 
-  const response = await pending;
-  assert.equal(response.status, 401);
-  assert.deepEqual(await response.json(), { error: "invalid_google_proof" });
+  assert.deepEqual(await payload(await pending, 401), { error: "invalid_google_proof" });
   assert.equal(await db.googleAuthEvent.count({ where: { eventHash } }), 0);
   assert.equal(await db.userSession.count({ where: { userId: actor.user.id } }), 2);
 });
@@ -702,9 +733,7 @@ test("signup rejects a grant that expires while its deletion waits even when the
     await blocker;
   }
 
-  const response = await pending;
-  assert.equal(response.status, 401);
-  assert.deepEqual(await response.json(), invalidGrant);
+  assert.deepEqual(await payload(await pending, 401), invalidGrant);
   assert.equal(await db.user.count({ where: { username: prefix + "_expired_signup" } }), 0);
   assert.equal(await db.googleIdentity.count({ where: { projectId, subject: proof.subject } }), 0);
   assert.equal(await db.googleAuthGrant.count({ where: { grantHash } }), 1);

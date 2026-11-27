@@ -1,16 +1,21 @@
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { HttpError, type AuthContext } from "./service.ts";
 
+export function lockedSession(context: AuthContext) {
+  // Materialization keeps the account lock ahead of the session lock, including when reused in a larger statement.
+  return Prisma.sql`WITH locked_account AS MATERIALIZED (
+    SELECT id FROM users WHERE id = ${context.user.id}::uuid AND deleted_at IS NULL FOR KEY SHARE
+  ), locked_session AS MATERIALIZED (
+    SELECT session.id FROM locked_account account JOIN user_sessions session ON session.user_id = account.id
+    WHERE session.id = ${context.sessionId}::uuid AND session.device_id = ${context.deviceId}::uuid
+      AND session.access_token_hash = ${context.accessTokenHash}::char(64) AND session.revoked_at IS NULL
+      AND session.expires_at > clock_timestamp() AND session.access_expires_at > clock_timestamp() FOR SHARE OF session
+  )`;
+}
+
 export async function requireCurrentSession(tx: Prisma.TransactionClient, context: AuthContext) {
-  // Acquire locks in the same order as account-wide revocation, before any conversation locks.
-  const accounts = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM users
-    WHERE id = ${context.user.id}::uuid AND deleted_at IS NULL FOR KEY SHARE`;
-  const sessions = accounts.length && await tx.$queryRaw<{ id: string }[]>`SELECT id FROM user_sessions
-    WHERE id = ${context.sessionId}::uuid AND user_id = ${context.user.id}::uuid
-      AND device_id = ${context.deviceId}::uuid AND access_token_hash = ${context.accessTokenHash}
-      AND revoked_at IS NULL AND expires_at > clock_timestamp() AND access_expires_at > clock_timestamp()
-    FOR SHARE`;
-  if (!sessions || !sessions.length || context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
+  const sessions = await tx.$queryRaw<{ id: string }[]>`${lockedSession(context)} SELECT id FROM locked_session`;
+  if (!sessions.length || context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
 }
 
 export async function lockActiveAccount(tx: Prisma.TransactionClient, userId: string) {

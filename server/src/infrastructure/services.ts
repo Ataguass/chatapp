@@ -6,12 +6,15 @@ import { join } from "node:path";
 import type { Logger } from "./log.ts";
 import { createReadiness } from "./readiness.ts";
 import type { settings } from "../config/settings.ts";
+import type { PerformanceProfile } from "./performance.ts";
 
-export function openServices(config: ReturnType<typeof settings>, log: Logger) {
+export function openServices(config: ReturnType<typeof settings>, log: Logger, profile?: PerformanceProfile) {
   const migrations = readdirSync(new URL("../../prisma/migrations/", import.meta.url), { withFileTypes: true })
     .filter(entry => entry.isDirectory()).map(entry => entry.name);
   if (!migrations.length) throw new Error("Missing release migration metadata");
-  const db = new PrismaClient({ datasourceUrl: config.databaseUrl });
+  const db = new PrismaClient({ datasourceUrl: config.databaseUrl,
+    log: profile ? [{ emit: "event", level: "query" }] : [] });
+  if (profile) db.$on("query", event => profile.query(event.query, event.duration));
   const redis = new Redis(config.redisUrl, {
     connectTimeout: config.deadline, commandTimeout: config.deadline, enableOfflineQueue: false,
     maxRetriesPerRequest: 1, retryStrategy: attempt => Math.min(250 * attempt, 4000),

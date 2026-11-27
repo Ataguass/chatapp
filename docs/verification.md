@@ -1,5 +1,82 @@
 # Backend verification
 
+## Phase 3 performance, Google and push verification
+
+Phase 3 uses Phase 2 commit `58f6c5c949a4a89cb1b020f78f3d405383a17cb4`. No new database migration was added. PostgreSQL retains the message-position trigger and the account, session, membership and direct-chat locking rules. Changes were exercised with isolated data and fixtures. The Google and FCM server tests used simulated providers.
+
+| Check | Evidence |
+| --- | --- |
+| Automated regression | All 108 Phase 2 tests and eight new tests passed on the final Linux amd64 run. `pnpm test` passed 49 tests and `pnpm test:integration` passed 67. TypeScript compiled and Prisma validation, deployment, drift and shell syntax checks passed. Earlier runs returned an intermittent `500` in existing Google expiry-lock tests. The final rerun passed both tests. Failed assertions now include the response body to make a recurrence diagnosable. |
+| Production builds and ARM64 | The Linux amd64 web and API images built. Buildx produced the final Linux ARM64 API image. In emulation it applied all 22 migrations with zero drift, ran as UID `1000`, passed bearer registration and authentication, delivered a committed message to an authorized socket, and shut down cleanly. |
+| Room membership and current bearer | A database lock held during membership removal blocked the queued recipient check. The removed socket received neither message. An authorized peer received both in order. A separate test verified that refreshing the bearer excluded an older connected socket while the current bearer received the committed message. |
+| Google identity | The tests cover enrollment, sign-in, explicit password-protected linking, unlinking, recovery, continued password sign-in, and existing session continuity. Matching email did not grant a link. Two competing accounts claiming the same provider subject produced one link. The last authentication method stayed attached. Invalid, expired, wrong-audience, wrong-issuer, revoked, disabled and replayed proofs were rejected. |
+| FCM HTTP v1 | Simulated responses cover one renewal after `401`, credential failures including `403`, transient `408`, `429` and `5xx`, unregistered-token cleanup and expiration before HTTP. Concurrent sends shared the OAuth bearer. Payloads carried generic text and allowlisted IDs. Repeated attempts for the same message kept the same Android and web notification tag. |
+| Persistent queue | A separate worker process was killed after leasing two installations. Before lease expiration neither was reclaimed. After fixture-driven expiration, competing workers claimed each installation once and removed the invalid token. Regression tests also cover retry timing, preferences, mute, blocking, group removal, revoked devices, account deletion and token replacement. |
+| Android emulator | Both debug APKs built with Gradle 8.9 and JDK 17. The Pixel 6 API 36 emulator ran one instrumentation test in each of three conditions against the final API image. All three passed. The test covered native password signup and sign-in, bearer rotation, device revocation, logout, and simulated notification routing followed by real API sync. Denied and granted notification states were asserted. Reinstall generated a new installation UUID. |
+| Database and recovery | The 22 existing migrations applied to a fresh database with zero Prisma drift. A populated fixture from the 20-migration release upgraded with the original account IDs, password, session, message IDs and positions, and private media bytes. The encrypted backup restored these into a clean project. Missing referenced media led to readiness `503`. Runtime privileges and API UID `1000` were verified. |
+
+### Pool diagnosis
+
+The benchmark used one API at 0.75 vCPU and 768 MiB, PostgreSQL at one vCPU and 1,536 MiB, Redis at 0.25 vCPU and 256 MiB, and synthetic clients in a shared group. Each client attempted one 20-message history page and one acknowledged Socket.IO send per second, with a staggered start and eight seconds of traffic. Each pool started from a fresh API process. These are short local measurements on Docker Desktop. Compare them with a subsequent Oracle canary under ordinary n8n and Hermes activity.
+
+| Baseline pool slots | 8 clients HTTP / ACK p95 (ms) | 24 clients HTTP / ACK p95 (ms) | 48 clients HTTP / ACK p95 (ms) | 48-client PostgreSQL lock-wait samples |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 42.11 / 39.63 | 134.85 / 96.92 | 1,289.52 / 705.17 | 7 / 79 |
+| 8 | 41.81 / 39.33 | 305.04 / 207.73 | 1,378.18 / 811.76 | 40 / 78 |
+| 12 | 33.30 / 24.64 | 96.93 / 92.86 | 1,398.02 / 861.77 | 51 / 78 |
+
+All three pools reached their configured connection count at 48 clients. The eight-slot API recorded 18 waiting queries at the closing snapshot and averaged 72.4% of one vCPU against a 75% cap, with 146.9 MiB RSS. Transaction admission p95 was 696.30 ms, the transaction body was 156.30 ms and socket send handling was 804.98 ms. The authorization and fan-out authorization p95 figures were 81.44 and 71.59 ms. Emit time alone was 3.28 ms p95. The stage recorded more than 1,000 membership SELECTs despite completing 344 sends, and roughly 900 separate user and session SELECTs. Socket budget p95 was 8.31 ms. API event-loop p95 of 80.74 ms coincided with the CPU ceiling. A larger pool increased contention on the conversation row updated by the message-position trigger. With 4, 8 and 12 slots, message insert query p95 was 22, 99 and 181 ms respectively. No baseline stage reported failed HTTP requests or ACKs.
+
+The optimization consolidated bearer and group authorization queries, aggregated reaction summaries in one query, reduced duplicate history reads and batched locked recipient checks and Socket.IO encoding. Direct-chat pair locking and the message-position trigger were retained. The default pool remains eight. In a separate 25,000-row PostgreSQL fixture, comparing a `text` parameter against the fixed-width token hash scanned all rows in 6.893 ms. Casting the parameter to `char(64)` used the existing unique index and took 0.041 ms. Raw bearer predicates in authentication, membership access and fan-out now use the matching type. Room events queue in bounded per-conversation batches. When the live delivery queue fills, the database remains authoritative and clients can recover message state through the existing sync API.
+
+### Before and after at eight pool slots
+
+| Clients | Baseline HTTP / ACK p95 (ms) | Final HTTP / ACK p95 (ms) | Final HTTP / ACK successes | Final PostgreSQL lock-wait samples |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 41.81 / 39.33 | 24.16 / 21.38 | 64 / 64 | 0 / 77 |
+| 24 | 305.04 / 207.73 | 19.17 / 17.46 | 192 / 192 | 0 / 79 |
+| 48 | 1,378.18 / 811.76 | 381.65 / 253.51 | 384 / 384 | 8 / 79 |
+| 64 | — | 24.22 / 22.01 | 512 / 512 | 1 / 79 |
+| 100 | — | 1,638.61 / 1,006.76 | 636 / 636 | 68 / 79 |
+
+All final stages reported zero failed HTTP requests and ACKs. The 64- and 100-client stages used separate synthetic groups. The 100-client stage used two disposable network sources and retained the API's per-source limits. Throughput at 100 clients reached about 70.8 operations per second on each transport and latency rose substantially. The 64-client result was faster than the 48-client result in this sample. These short, separately seeded stages do not establish a production capacity ceiling.
+
+At 48 clients, earlier optimized runs measured 53.90 / 54.90 ms and 242.62 / 181.23 ms. The final run met the Socket.IO ACK target of 300 ms. HTTP p95 exceeded the 200 ms target in two of the three optimized runs, including the final run. In that final run, average CPU was 48.7% of one vCPU, RSS was 144.6 MiB, and event-loop p95 was 30.92 ms. Authorization and fan-out authorization p95 fell to 4.86 and 8.27 ms. Measured transaction entry p95 fell to 126.62 ms. The Prisma connection-acquisition histogram recorded about 467 ms average wait in the baseline and 12 ms in the final stage, based on stage-start and stage-end counter deltas. The histogram bucket containing p95 had an upper bound of 1,000 ms in the baseline and 500 ms in the final stage. These bounds are distinct from the application's directly timed transaction admission.
+
+### Changed files
+
+| Files | Reason |
+| --- | --- |
+| `server/src/modules/auth/service.ts`, `server/src/modules/auth/account-lock.ts`, `server/src/modules/messages/service.ts` | Consolidate indexed bearer lookup and locked group access. Keep direct-chat locking, preserve history visibility, and aggregate reactions in one query. |
+| `server/src/realtime/gateway.ts` | Share locked recipient checks across a bounded batch, encode each event once, and require the current bearer for recipient authorization. |
+| `server/src/infrastructure/performance.ts`, `server/src/infrastructure/operations.ts`, `server/src/infrastructure/services.ts`, `server/src/config/settings.ts`, `server/src/index.ts`, `server/prisma/schema.prisma`, `server/scripts/staged-load.ts`, `docker-compose.yml` | Add opt-in private phase timings, Prisma pool metrics and PostgreSQL lock sampling. The Prisma generator flag changes diagnostics only. |
+| `server/src/modules/notifications/service.ts`, `server/src/infrastructure/firebase-credentials.ts`, `infrastructure/docker-compose.firebase.example.yml` | Keep message data private, use notification replacement tags, retry provider timeouts, and enforce separate Auth and FCM principals. |
+| `server/test/core/push-provider.test.ts`, `server/test/integration/backend.test.ts`, `server/test/integration/google-auth.test.ts`, `server/test/integration/push-worker.test.ts` | Cover provider behavior, room revocation, Google identity races, and worker recovery. |
+| `integration/android/`, `docs/api.md`, `docs/deployment.md`, `docs/verification.md` | Supply the disposable Android harness, sync behavior, release and rollback procedures, and evidence. |
+
+### External release checks
+
+Phase 3 provider and device readiness requires authorized access to the Firebase project, two separately scoped service accounts, an isolated HTTPS endpoint with Firebase Android registration for the harness, a physical Android device, and a second test installation. These checks cover real Google proofs, FCM token registration and rotation, foreground and background delivery, delivery after ordinary process termination, force-stop behavior, permissions, notification taps and multiple installations. Production delivery stays disabled. Apple signing and APNs verification are deferred. The Oracle canary and an actual off-host backup destination remain separate release checks. See the [deployment and rollback runbook](deployment.md#phase-3-provider-verification-and-rollback) and [Android test matrix](../integration/android/README.md#live-provider-setup).
+
+### Acceptance checklist
+
+- [x] Phase 1 and Phase 2 history preserved and a dedicated Phase 3 branch created.
+- [x] Tested multiple pool sizes and measured acquisition, transaction, PostgreSQL, authorization, fan-out, socket handler and process timing.
+- [x] Repeated the 8, 24 and 48-client workloads and ran 64 and 100-client stages.
+- [x] Met the 300 ms Socket.IO ACK p95 target at 48 clients in the final local run.
+- [ ] Consistently meet the 200 ms HTTP p95 target at 48 clients. The final local run measured 381.65 ms.
+- [x] Preserved session, membership, block, idempotency and message-position rules in local regression tests.
+- [x] Verified Google enrollment, sign-in, link, unlink, recovery, invalid tokens and concurrent claims with simulated provider proofs.
+- [x] Verified FCM authentication, retry and privacy with simulated responses and persistent lease recovery against PostgreSQL.
+- [x] Built and exercised the Android harness on an emulator with a real disposable backend and synthetic notifications.
+- [x] Validated separate read-only secret declarations and the disabled FCM default in Compose.
+- [x] Ran 116 backend tests, TypeScript compilation, Prisma validation, and schema drift and protocol compatibility checks.
+- [x] Built production images and ran the ARM64 database, authentication and Socket.IO smoke test in emulation.
+- [x] Rehearsed the populated database upgrade and encrypted restore. Existing data, sessions and contracts remained compatible in the fixtures.
+- [ ] Execute the Google and FCM provider checks using authorized staging credentials.
+- [ ] Verify physical Android delivery in each lifecycle state and on multiple installations.
+- [ ] Measure the Oracle canary and verify the actual off-host destination during an approved window.
+
 ## Phase 2 native and reliability checks
 
 Phase 2 branches from `81682865822b4b21ad0b14eb430a9eea1a04bc81`, the preserved Phase 1 implementation. Local verification used disposable Docker projects with synthetic accounts and media, Node 24.22.3, PostgreSQL 16, Redis 7.4, and Caddy 2.10.2. The device client exercised Android, iOS and desktop platform values and used the real REST and Socket.IO transports.

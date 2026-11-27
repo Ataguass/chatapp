@@ -1,0 +1,183 @@
+package dev.chatapp.integration;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.text.InputType;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import androidx.credentials.CredentialManager;
+import androidx.credentials.CredentialManagerCallback;
+import androidx.credentials.CustomCredential;
+import androidx.credentials.GetCredentialRequest;
+import androidx.credentials.GetCredentialResponse;
+import androidx.credentials.exceptions.GetCredentialException;
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.GoogleAuthProvider;
+import com.google.firebase.messaging.FirebaseMessaging;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import org.json.JSONObject;
+
+public final class HarnessActivity extends Activity {
+    private final ExecutorService network = Executors.newSingleThreadExecutor();
+    private CancellationSignal signIn;
+    private HarnessApi api;
+    private EditText username, password, conversation, deviceId;
+    private TextView status;
+    private LinearLayout column;
+
+    @Override public void onCreate(Bundle bundle) {
+        super.onCreate(bundle);
+        api = new HarnessApi(this);
+        column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(24, 24, 24, 24);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(column);
+        setContentView(scroll);
+        status = new TextView(this);
+        column.addView(status);
+        status("Installation " + api.store.installationId() + (firebaseReady() ? " · Firebase configured" : " · Local API only"));
+        username = field("Chatapp username");
+        password = field("Chatapp password");
+        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        conversation = field("Conversation UUID");
+        deviceId = field("Device UUID to revoke");
+        button("Register", () -> passwordSignIn(true));
+        button("Sign in", () -> passwordSignIn(false));
+        button("Sign in with Google", this::google);
+        button("Refresh Chatapp session", () -> run("Session refreshed", api::refresh));
+        button("Sync conversation", this::sync);
+        button("Notification permission", () -> {
+            if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+            else status(HarnessMessaging.mayNotify(this) ? "Notifications enabled" : "Notifications disabled in settings");
+        });
+        button("Register current Firebase token", () -> token(false));
+        button("Rotate Firebase token and register", () -> token(true));
+        button("Show current device", () -> network.execute(() -> {
+            try { status("Current device " + api.currentDevice()); }
+            catch (Exception error) { failed(error); }
+        }));
+        button("Revoke device", () -> {
+            String raw = deviceId.getText().toString();
+            run("Device revoked", () -> api.authed("/users/me/devices/" + UUID.fromString(raw), "DELETE", null));
+        });
+        button("Log out", () -> run("Logged out", () -> {
+            api.logout();
+            if (firebaseReady()) FirebaseAuth.getInstance().signOut();
+            return null;
+        }));
+        route(getIntent());
+    }
+
+    private EditText field(String label) {
+        EditText field = new EditText(this);
+        field.setSingleLine();
+        field.setHint(label);
+        column.addView(field);
+        return field;
+    }
+
+    private void button(String title, Runnable action) {
+        Button button = new Button(this);
+        button.setText(title);
+        button.setOnClickListener(view -> action.run());
+        column.addView(button);
+    }
+
+    private void status(String text) { runOnUiThread(() -> { if (!isDestroyed()) status.setText(text); }); }
+    private boolean firebaseReady() { return !FirebaseApp.getApps(this).isEmpty(); }
+    private void failed(Exception error) {
+        status(error instanceof HarnessApi.Failure ? error.getMessage() + " · check session or input" : "Harness operation failed");
+    }
+
+    private interface Work { Object call() throws Exception; }
+    private void run(String result, Work work) {
+        network.execute(() -> {
+            try { work.call(); status(result); }
+            catch (Exception error) { failed(error); }
+        });
+    }
+
+    private void passwordSignIn(boolean register) {
+        String name = username.getText().toString(), value = password.getText().toString();
+        password.setText("");
+        run("Signed in", () -> api.signIn(name, value, register));
+    }
+
+    private void token(boolean rotate) {
+        if (!firebaseReady()) { status("Firebase configuration required"); return; }
+        FirebaseMessaging messaging = FirebaseMessaging.getInstance();
+        Runnable register = () -> messaging.getToken().addOnSuccessListener(value ->
+            run("Current Firebase token registered", () -> { api.replacePushToken(value); return null; }))
+            .addOnFailureListener(error -> status("Could not obtain a Firebase registration token"));
+        if (rotate) messaging.deleteToken().addOnSuccessListener(value -> register.run())
+            .addOnFailureListener(error -> status("Could not rotate Firebase registration token"));
+        else register.run();
+    }
+
+    private void google() {
+        if (!firebaseReady() || BuildConfig.GOOGLE_WEB_CLIENT_ID.isEmpty()) {
+            status("Firebase and Google Web client configuration required");
+            return;
+        }
+        String name = username.getText().toString();
+        if (signIn != null) signIn.cancel();
+        signIn = new CancellationSignal();
+        GetGoogleIdOption option = new GetGoogleIdOption.Builder().setServerClientId(BuildConfig.GOOGLE_WEB_CLIENT_ID)
+            .setFilterByAuthorizedAccounts(false).build();
+        CredentialManager.create(this).getCredentialAsync(this, new GetCredentialRequest.Builder().addCredentialOption(option).build(),
+            signIn, getMainExecutor(), new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
+                @Override public void onError(GetCredentialException error) { status("Google credentials unavailable or canceled"); }
+                @Override public void onResult(GetCredentialResponse result) {
+                    if (!(result.getCredential() instanceof CustomCredential custom)
+                        || !GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL.equals(custom.getType())) {
+                        status("Unexpected Google credential"); return;
+                    }
+                    try {
+                        String idToken = GoogleIdTokenCredential.createFrom(custom.getData()).getIdToken();
+                        FirebaseAuth.getInstance().signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+                            .addOnSuccessListener(signed -> signed.getUser().getIdToken(false)
+                                .addOnSuccessListener(proof -> run("Google session established", () -> api.signInGoogle(proof.getToken(), name)))
+                                .addOnFailureListener(error -> status("Firebase identity proof unavailable")))
+                            .addOnFailureListener(error -> status("Firebase Google sign-in failed"));
+                    } catch (Exception error) { status("Google credential could not be verified"); }
+                }
+            });
+    }
+
+    private void sync() {
+        String id = conversation.getText().toString();
+        network.execute(() -> {
+            try { status("Conversation synchronized · " + api.sync(id) + " changes"); }
+            catch (Exception error) { failed(error); }
+        });
+    }
+
+    private void route(Intent intent) {
+        String id = HarnessMessaging.tappedConversation(this, intent);
+        if (id != null) { conversation.setText(id); sync(); }
+    }
+
+    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); route(intent); }
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] grants) {
+        super.onRequestPermissionsResult(code, names, grants);
+        if (code == 1) status(HarnessMessaging.mayNotify(this) ? "Notifications enabled" : "Notifications denied");
+    }
+    @Override protected void onDestroy() {
+        if (signIn != null) signIn.cancel();
+        network.shutdown();
+        super.onDestroy();
+    }
+}
