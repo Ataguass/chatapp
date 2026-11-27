@@ -75,6 +75,28 @@ enum DirectCallEndReason {
   @@map("direct_call_end_reason")
 }
 
+enum DirectCallState {
+  initiated
+  ringing
+  accepted
+  connecting
+  connected
+  declined
+  busy
+  canceled
+  missed
+  expired
+  ended
+  failed
+  @@map("direct_call_state")
+}
+
+enum CallPushKind {
+  incoming_call
+  missed_call
+  @@map("call_push_kind")
+}
+
 enum ReportCategory {
   spam
   harassment
@@ -306,12 +328,26 @@ model DirectCall {
   acceptedAt     DateTime?           @map("accepted_at") @db.Timestamptz(3)
   endedAt        DateTime?           @map("ended_at") @db.Timestamptz(3)
   endReason      DirectCallEndReason? @map("end_reason")
+  state          DirectCallState     @default(initiated)
+  expiresAt      DateTime?           @map("expires_at") @db.Timestamptz(3)
+  callerDeviceId String?             @map("caller_device_id") @db.Uuid
+  recipientDeviceId String?          @map("recipient_device_id") @db.Uuid
+  callerSessionId String?            @map("caller_session_id") @db.Uuid
+  recipientSessionId String?         @map("recipient_session_id") @db.Uuid
+  callerMediaConnected Boolean       @default(false) @map("caller_media_connected")
+  recipientMediaConnected Boolean    @default(false) @map("recipient_media_connected")
+  callerReconnectUntil DateTime?     @map("caller_reconnect_until") @db.Timestamptz(3)
+  recipientReconnectUntil DateTime?  @map("recipient_reconnect_until") @db.Timestamptz(3)
   conversation   Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   caller         User                @relation("OutgoingCalls", fields: [callerId], references: [id], onDelete: Cascade)
   recipient      User                @relation("IncomingCalls", fields: [recipientId], references: [id], onDelete: Cascade)
+  pushJobs       CallPushJob[]
   @@index([callerId, startedAt, id])
   @@index([recipientId, startedAt, id])
   @@index([conversationId])
+  @@index([callerId, endedAt])
+  @@index([recipientId, endedAt])
+  @@index([state, expiresAt])
   @@map("direct_calls")
 }
 
@@ -466,9 +502,27 @@ model PushToken {
   user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
   device    UserDevice   @relation(fields: [deviceId, userId], references: [id, userId], onDelete: Cascade, map: "push_tokens_device_user_fkey")
   messageJobs MessagePushJob[]
+  callJobs CallPushJob[]
   @@index([userId])
   @@index([deviceId, userId])
   @@map("push_tokens")
+}
+
+model CallPushJob {
+  callId      String      @map("call_id") @db.Uuid
+  pushTokenId String      @map("push_token_id") @db.Uuid
+  kind        CallPushKind
+  attempts    Int         @default(0)
+  availableAt DateTime    @default(now()) @map("available_at") @db.Timestamptz(3)
+  expiresAt   DateTime    @map("expires_at") @db.Timestamptz(3)
+  leaseId     String?     @map("lease_id") @db.Uuid
+  call        DirectCall  @relation(fields: [callId], references: [id], onDelete: Cascade)
+  pushToken   PushToken   @relation(fields: [pushTokenId], references: [id], onDelete: Cascade)
+  @@id([callId, pushTokenId, kind])
+  @@index([availableAt, callId, pushTokenId], map: "call_push_jobs_available_idx")
+  @@index([expiresAt])
+  @@index([pushTokenId])
+  @@map("call_push_jobs")
 }
 
 model MessagePushJob {

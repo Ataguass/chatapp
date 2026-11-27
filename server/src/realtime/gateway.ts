@@ -9,11 +9,11 @@ import { socketAction, socketSource, type AbuseLimiter } from "../infrastructure
 import { isDependencyFailure } from "../infrastructure/dependency-failure.ts";
 import type { PerformanceProfile } from "../infrastructure/performance.ts";
 import type { PresenceService } from "../modules/users/presence.ts";
-import type { CallHistory } from "../modules/calls/history.ts";
+import type { CallLifecycle } from "../modules/calls/lifecycle.ts";
 import { createCallSignaling } from "./calls.ts";
 
 type SocketServices = { auth: AuthService & Pick<ReturnType<typeof createAuthService>, "checkSession">;
-  messages: MessageService; presence?: PresenceService; callHistory?: CallHistory;
+  messages: MessageService; presence?: PresenceService; callLifecycle?: CallLifecycle;
   abuse?: AbuseLimiter; trustedProxyIps?: readonly string[]; profile?: PerformanceProfile };
 type Ack<T = unknown> = (result: { ok: true; data: T } | { ok: false; error: string }) => void;
 type ClientSocket = Socket & {
@@ -210,16 +210,16 @@ export function createRealtimeGateway(
     scheduleBatch(conversationId, batch);
   }
 
-  const calls = createCallSignaling(io, services.messages.callPeer, (raw, conversationId, work) => {
+  const calls = createCallSignaling(io, services.callLifecycle, raw => (raw as ClientSocket).data.context, (raw, conversationId, work) => {
     const socket = raw as ClientSocket;
     const context = socket.data.context!;
     return services.messages.withAccess(conversationId, context.user.id, context, async () => {
       if (!live(socket)) throw new HttpError(401, "unauthorized");
       work();
     });
-  }, socket => live(socket as ClientSocket), (conversationId, sockets, deliver) => {
+  }, (conversationId, sockets, deliver) => {
     authorizeRecipients(conversationId, sockets as ClientSocket[], deliver);
-  }, services.callHistory);
+  }, log);
 
   io.use(async (socket, next) => {
     const supplied = socket.handshake.auth?.token;
@@ -525,5 +525,6 @@ export function createRealtimeGateway(
     });
   });
 
-  return Object.assign(io, { endCallsBetween: calls.endBetween, evictConversation, publishConversation, subscribeUsers, emitUsers });
+  return Object.assign(io, { endCallsBetween: calls.endBetween, publishCall: calls.changed,
+    evictConversation, publishConversation, subscribeUsers, emitUsers });
 }

@@ -230,6 +230,17 @@ write("delete", P+"/tokens/current", "removePushToken", undefined, null);
 get("/v1/calls/ice", "getCallIce", ref("CallIceConfiguration"));
 get("/v1/calls/history", "listCalls", page("calls", ref("DirectCallRecord")), [cursor]);
 get("/v1/calls/{callId}", "getCall", ref("DirectCallRecord"));
+const callView = ref("DirectCallInvitationView");
+const callStart = object({ callId: uid, conversationId: uid, kind: ref("CallKind") });
+variants("/v1/calls", "startDirectCall", callStart, callView);
+get("/v1/calls/{callId}/invitation", "getDirectCallInvitation", callView, [],
+  { description: "Fetch current state before ringing. A push notification or socket event is a hint." });
+get("/v1/calls/invitations", "listIncomingCallInvitations", list(callView), [],
+  { description: "Discover actionable incoming calls after reconnecting or opening the application." });
+for (const action of ["accept", "decline", "cancel", "end", "resume", "connecting", "connected"]) {
+  write("post", "/v1/calls/{callId}/" + action, action + "DirectCall", undefined, callView,
+    { description: "Applies the authorized transition and returns the current invitation state." });
+}
 write("post", "/v1/reports", "reportMessage", object({ conversationId: uid, messageId: uid, category: reportCategory, details: str },
   ["conversationId", "messageId", "category"]), null, { ok: { 202: success(object({ id: uid, status: reportStatus, createdAt: str })) } });
 get("/v1/admin/reports", "listReports", page("reports", report), [cursor, query("status", reportStatus)]);
@@ -266,7 +277,8 @@ const clientEvents = {
   "conversation:read": client(conversationMessage, ack(read)),
   "typing:start": client(conversationId), "typing:stop": client(conversationId),
   "call:start": client(object({ callId: uid, conversationId: uid, kind: ref("CallKind") }), callAck),
-  "call:accept": client(callRef, callAck), "call:end": client(callRef), "call:signal": client(signal),
+  "call:accept": client(callRef, callAck), "call:resume": client(callRef, callAck),
+  "call:end": client(callRef), "call:signal": client(signal),
 };
 const serverEvents = {
   "conversation:created": ref("ConversationSummary"), "conversation:invalidated": conversationId,
@@ -277,7 +289,7 @@ const serverEvents = {
   "typing:start": ref("TypingEvent"), "typing:stop": ref("TypingEvent"), "presence:update": ref("ConversationPresence"),
   "group:member_added": ref("GroupMemberEvent"), "group:member_removed": ref("GroupMemberRemovedEvent"),
   "group:role_changed": ref("GroupMemberEvent"), "group:updated": ref("GroupConversationUpdatedEvent"),
-  "call:incoming": ref("CallInvitation"), "call:accepted": callRef, "call:signal": signal,
+  "call:incoming": ref("CallInvitation"), "call:accepted": callRef, "call:resumed": callRef, "call:signal": signal,
   "call:ended": object({ callId: uid, reason: { anyOf: [ref("DirectCallEndReason"), { const: "answered_elsewhere" }] } }),
 };
 const socketio = {

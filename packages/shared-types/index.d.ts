@@ -152,6 +152,16 @@ export type CallIceConfiguration = {
 };
 
 export type CallInvitation = { callId: string; conversationId: string; callerId: string; kind: CallKind };
+export type DirectCallState = "initiated" | "ringing" | "accepted" | "connecting" | "connected" |
+  "declined" | "busy" | "canceled" | "missed" | "expired" | "ended" | "failed";
+export type DirectCallPush = { type: "incoming_call" | "missed_call"; callId: string };
+export type DirectCallInvitationView = CallInvitation & {
+  recipientId: string;
+  state: DirectCallState;
+  expiresAt: string | null;
+  reconnectUntil: string | null;
+  selectedDevice: boolean;
+};
 
 export type CallSignal =
   | { description: { type: "offer" | "answer"; sdp: string } }

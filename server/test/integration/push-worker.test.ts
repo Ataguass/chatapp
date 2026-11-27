@@ -12,6 +12,8 @@ import { createMessageService } from "../../src/modules/messages/service.ts";
 import { createNotificationService } from "../../src/modules/notifications/service.ts";
 import { createDeviceService } from "../../src/modules/users/devices.ts";
 import { createPushWorker, enqueueMessagePush } from "../../src/modules/notifications/worker.ts";
+import { createCallLifecycle } from "../../src/modules/calls/lifecycle.ts";
+import { createCallPushWorker, enqueueCallPush } from "../../src/modules/calls/push.ts";
 
 const url = readConnection(process.env, "DATABASE_URL");
 
@@ -114,5 +116,47 @@ test("queued push skips removed group members and revoked device installations",
     await worker.sweep();
     assert.equal(calls, 0);
     assert.equal(await db.messagePushJob.count({ where: { messageId: result.message.id } }), 0);
+  } finally { await worker.close(); }
+});
+
+test("a restarted call worker reclaims only expired leases for the original eligible installations", { timeout: 15_000 }, async t => {
+  const { db, auth, actor, conversations, messages, notification, chats } = await fixture(t);
+  const caller = await actor(), recipient = await actor();
+  const second = await auth.login({ ...recipient.details, installationId: randomUUID() });
+  const tokens = [randomUUID(), randomUUID()];
+  await notification.register(recipient.context, tokens[0]);
+  await notification.register(await auth.authenticate(second.accessToken), tokens[1]);
+  const { conversation } = await conversations.openDirect(caller.session.user.id, { userId: recipient.session.user.id });
+  chats.push(conversation.id);
+  const lifecycle = createCallLifecycle(db, messages, () => {}, enqueueCallPush);
+  const callId = randomUUID();
+  await lifecycle.start(caller.context, { callId, conversationId: conversation.id, kind: "voice" });
+  const child = spawn(process.execPath, ["--input-type=module", "-e",
+    "import { PrismaClient } from '@prisma/client'; import { createCallPushWorker } from './src/modules/calls/push.ts';" +
+    "const worker=createCallPushWorker(new PrismaClient(),()=>new Promise(()=>{}),()=>false,()=>{});" +
+    "setInterval(()=>{},1000); await worker.sweep();"], { env: { ...process.env, DATABASE_URL: url }, stdio: "ignore" });
+  const exit = once(child, "exit");
+  try {
+    let count = 0;
+    for (let attempt = 0; attempt < 100 && count !== 2; attempt++) {
+      count = await db.callPushJob.count({ where: { callId, leaseId: { not: null } } });
+      if (count !== 2) await pause(25);
+    }
+    assert.equal(count, 2);
+  } finally { child.kill("SIGKILL"); await exit; }
+
+  const received: string[] = [];
+  const worker = createCallPushWorker(db, async (token, data) => {
+    assert.deepEqual(data, { type: "incoming_call", callId });
+    received.push(token);
+    return { status: "sent" };
+  }, () => false, () => {});
+  try {
+    await worker.sweep();
+    assert.deepEqual(received, []);
+    await db.callPushJob.updateMany({ where: { callId }, data: { availableAt: new Date(0) } });
+    await worker.sweep();
+    assert.deepEqual(received.sort(), tokens.sort());
+    assert.equal(await db.callPushJob.count({ where: { callId } }), 0);
   } finally { await worker.close(); }
 });

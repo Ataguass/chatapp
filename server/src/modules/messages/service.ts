@@ -186,19 +186,24 @@ export function createMessageService(db: PrismaClient,
       const authStarted = profile && performance.now();
       if (!uuidPattern.test(conversationId)) throw new HttpError(400, "invalid_conversation_id");
       const mode = updateMember ? Prisma.sql`FOR NO KEY UPDATE OF member` : Prisma.sql`FOR SHARE OF member`;
+      let expiresAt: number | undefined;
       if (context) {
         if (context.user.id !== userId) throw new HttpError(401, "unauthorized");
         // A group needs account, session and membership locks. Direct chats still acquire
         // their pair lock before checking membership and both directions of blocking.
-        const [access] = await tx.$queryRaw<{ authenticated: boolean; group_chat: boolean; member: boolean }[]>`
+        const [access] = await tx.$queryRaw<{ expiresAt: Date | null; group_chat: boolean; member: boolean }[]>`
           ${lockedSession(context)}, group_chat AS MATERIALIZED (
             SELECT id FROM conversations WHERE id = ${conversationId}::uuid AND type = 'group'
           ), locked_member AS MATERIALIZED (
             SELECT member.user_id FROM conversation_members member JOIN group_chat ON group_chat.id = member.conversation_id
             CROSS JOIN locked_session WHERE member.user_id = ${userId}::uuid AND member.left_at IS NULL ${mode}
-          ) SELECT EXISTS (SELECT 1 FROM locked_session) AS authenticated,
-            EXISTS (SELECT 1 FROM group_chat) AS group_chat, EXISTS (SELECT 1 FROM locked_member) AS member`;
-        if (!access.authenticated || context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
+          ), membership_result AS MATERIALIZED (
+            SELECT EXISTS (SELECT 1 FROM locked_member) AS member
+          ) SELECT (SELECT expires_at FROM locked_session WHERE expires_at > clock_timestamp()) AS "expiresAt",
+            EXISTS (SELECT 1 FROM group_chat) AS group_chat, membership_result.member FROM membership_result`;
+        if (!access.expiresAt) throw new HttpError(401, "unauthorized");
+        expiresAt = Math.min(access.expiresAt.getTime(), context.accessExpiresAt);
+        if (expiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
         if (access.group_chat) {
           if (!access.member) throw new HttpError(403, "conversation_access_denied");
           if (authStarted !== undefined) profile!.record("access.authorization", performance.now() - authStarted);
@@ -210,7 +215,15 @@ export function createMessageService(db: PrismaClient,
         WHERE conversation_id = ${conversationId}::uuid AND user_id = ${userId}::uuid AND left_at IS NULL ${mode}`;
       if (!member.length) throw new HttpError(403, "conversation_access_denied");
       if (direct) await assertNotBlocked(tx, direct, userId);
-      if (context && context.accessExpiresAt <= Date.now()) throw new HttpError(401, "unauthorized");
+      if (expiresAt !== undefined) {
+        const remaining = expiresAt - Date.now();
+        if (remaining <= 0) throw new HttpError(401, "unauthorized");
+        if (remaining < 5_000) {
+          const [{ expired }] = await tx.$queryRaw<{ expired: boolean }[]>`
+            SELECT ${new Date(expiresAt)}::timestamptz <= clock_timestamp() AS expired`;
+          if (expired) throw new HttpError(401, "unauthorized");
+        }
+      }
       if (authStarted !== undefined) profile!.record("access.authorization", performance.now() - authStarted);
       return work(tx, direct);
     });

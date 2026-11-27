@@ -1,5 +1,7 @@
 # Backend verification
 
+See [Phase 4 direct calling](direct-calling.md) for the Google contention investigation, call lifecycle checks, restore evidence, and the physical-device release matrix.
+
 ## Phase 3 performance, Google and push verification
 
 Phase 3 uses Phase 2 commit `58f6c5c949a4a89cb1b020f78f3d405383a17cb4`. No new database migration was added. PostgreSQL retains the message-position trigger and the account, session, membership and direct-chat locking rules. Changes were exercised with isolated data and fixtures. The Google and FCM server tests used simulated providers.

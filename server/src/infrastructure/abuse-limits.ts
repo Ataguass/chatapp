@@ -42,6 +42,7 @@ export function createAbuseLimits(redis: Pick<Redis, "eval">): AbuseLimiter {
 }
 
 export function httpAction(method: string, path: string): AbuseAction {
+  if (path === "/v1/calls" || path.startsWith("/v1/calls/")) return "call";
   if (path === "/v1/users/search") return "search";
   if (/\/(invites)(\/|$)/.test(path)) return "invite";
   if (method === "GET" && path.endsWith("/sync")) return "sync";

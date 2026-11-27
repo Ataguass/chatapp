@@ -27,6 +27,8 @@ import { createMediaCleanup } from "./infrastructure/media-cleanup.ts";
 import { createPrivateMedia } from "./infrastructure/private-upload.ts";
 import { createStoryService } from "./modules/stories/service.ts";
 import { createCallHistory } from "./modules/calls/history.ts";
+import { createCallLifecycle } from "./modules/calls/lifecycle.ts";
+import { createCallPushWorker, enqueueCallPush } from "./modules/calls/push.ts";
 import { readIceSettings } from "./modules/calls/ice.ts";
 import { createAdminService, systemAdminIds } from "./modules/admin/service.ts";
 
@@ -66,8 +68,20 @@ function start() {
   });
   const attachments = createAttachmentService(services.db, messages, media);
   const mediaCleanup = createMediaCleanup(services.db, config.mediaStoragePath, log, { isPending: media.isPending });
-  const callHistory = createCallHistory(services.db, log);
+  const callHistory = createCallHistory(services.db);
   let realtime: ReturnType<typeof createRealtimeGateway> | undefined;
+  const callLifecycle = createCallLifecycle(services.db, messages, (call, previous) => realtime?.publishCall(call, previous),
+    notifications.enabled ? enqueueCallPush : undefined);
+  const callPushWorker = notifications.enabled ? createCallPushWorker(services.db, notifications.send,
+    (userId, deviceId) => Boolean(realtime?.sockets.adapter.rooms.get(`device:${userId}:${deviceId}`)?.size), log) : undefined;
+  let callMaintenance: Promise<void> | undefined;
+  const sweepCalls = () => {
+    callMaintenance ??= callHistory.recover().then(() => callLifecycle.sweep())
+      .catch(() => log("call.maintenance_failed")).finally(() => { callMaintenance = undefined; });
+  };
+  const callTimer = setInterval(sweepCalls, 2000);
+  callTimer.unref();
+  sweepCalls();
   const presence = createPresenceService(services.db, userId => realtime?.sockets.adapter.rooms.has(`user:${userId}`) ?? false);
   const app = createApp(services.ready, log, {
     abuse,
@@ -97,7 +111,7 @@ function start() {
     attachments,
     media,
     stories: createStoryService(services.db, media),
-    calls: { history: callHistory, ice },
+    calls: { history: callHistory, ice, lifecycle: callLifecycle },
     admin: { service: createAdminService(services.db, messages, config.mediaLimits), ids: adminIds },
     notifications,
     publishConversationCreated: conversation => {
@@ -134,7 +148,7 @@ function start() {
   const server = createServer(app);
   server.headersTimeout = 10000;
   server.requestTimeout = 30000;
-  const gateway = createRealtimeGateway(server, { auth, messages, presence, callHistory, abuse, profile,
+  const gateway = createRealtimeGateway(server, { auth, messages, presence, callLifecycle, abuse, profile,
     trustedProxyIps: config.trustedProxyIps }, config.socketAllowedOrigins, log);
   realtime = gateway;
   const ops = config.opsPort ? operations.listen(config.opsPort, {
@@ -148,13 +162,15 @@ function start() {
     if (stopping) return;
     stopping = true;
     services.drain();
+    clearInterval(callTimer);
     profile?.close();
     ops?.close();
     log("server.stopping", { reason });
     const hardDeadline = setTimeout(() => process.exit(1), 10000);
     gateway.close(async () => {
       try {
-        await Promise.all([mediaCleanup.close(), sessionCleanup.close(), googleCleanup?.close(), pushWorker?.close(), callHistory.flush()]);
+        await Promise.all([mediaCleanup.close(), sessionCleanup.close(), googleCleanup?.close(), pushWorker?.close(),
+          callPushWorker?.close(), callMaintenance]);
         await services.close();
         process.exitCode = exitCode;
       } catch {

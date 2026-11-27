@@ -57,4 +57,43 @@ public final class NativeHarnessTest {
         assertNull(api.store.session());
         assertEquals(installation, api.store.installationId());
     }
+
+    @Test public void durableInvitationAndStaleWakeUp() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        assertTrue(BuildConfig.API_ORIGIN.startsWith("http://127.0.0.1:"));
+        String mediaPermission = InstrumentationRegistry.getArguments().getString("expectMedia");
+        if (mediaPermission != null) {
+            int expected = Boolean.parseBoolean(mediaPermission) ? android.content.pm.PackageManager.PERMISSION_GRANTED :
+                android.content.pm.PackageManager.PERMISSION_DENIED;
+            assertEquals(expected, context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO));
+            assertEquals(expected, context.checkSelfPermission(android.Manifest.permission.CAMERA));
+        }
+        HarnessApi api = new HarnessApi(context);
+        String prefix = UUID.randomUUID().toString().replace("-", "").substring(0, 14);
+        String password = "synthetic call harness password";
+        String recipient = api.signIn("call_rec_" + prefix, password, true).getString("id");
+        JSONObject recipientSession = api.store.session();
+        api.signIn("call_from_" + prefix, password, true);
+        JSONObject callerSession = api.store.session();
+        String conversation = api.authed("/conversations/direct", "POST", new JSONObject().put("userId", recipient)).getString("id");
+        String first = UUID.randomUUID().toString();
+        assertEquals("ringing", api.startCall(first, conversation, "voice").getString("state"));
+        api.store.save(recipientSession);
+        Intent hint = HarnessMessaging.callRoute(context, first);
+        assertEquals(first, HarnessMessaging.tappedCall(hint));
+        assertEquals("ringing", api.callState(first).getString("state"));
+        assertEquals(HarnessMessaging.mayNotify(context), HarnessMessaging.verifyCallAndNotify(context, api, "incoming_call", first));
+        assertEquals("accepted", api.callAction(first, "accept").getString("state"));
+        assertFalse(HarnessMessaging.verifyCallAndNotify(context, api, "incoming_call", first));
+        assertEquals("accepted", api.callAction(first, "resume").getString("state"));
+        assertEquals("ended", api.callAction(first, "end").getString("state"));
+        api.store.save(callerSession);
+        String second = UUID.randomUUID().toString();
+        api.startCall(second, conversation, "video");
+        assertEquals("canceled", api.callAction(second, "cancel").getString("state"));
+        api.store.save(recipientSession);
+        assertFalse(HarnessMessaging.verifyCallAndNotify(context, api, "incoming_call", second));
+        assertEquals(2, api.authed("/calls/history", "GET", null).getJSONArray("calls").length());
+        api.logout();
+    }
 }

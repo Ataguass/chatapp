@@ -339,15 +339,19 @@ Privacy accepts `{ "visibility": "connections", "userIds": [] }`. Connections ar
 
 ## Direct calls
 
-The gateway rings the other member of an authorized direct chat using `call:start` (`callId`, `conversationId`, `kind`). The other member receives `call:incoming` and can send `call:accept` or `call:end` with the call ID. The caller receives `call:accepted` before creating a WebRTC offer. Offers, answers and ICE candidates use `call:signal` and are relayed only between the chosen sockets. The gateway emits `call:ended` when a participant hangs up, disconnects, is blocked or the ring times out.
+The gateway persists an invitation when an authorized direct-chat member sends `call:start` (`callId`, `conversationId`, `kind`). Connected devices receive a `call:incoming` hint. The recipient can send `call:accept` or `call:end` with the call ID. The caller receives `call:accepted` before creating a WebRTC offer. Offers, answers and ICE candidates use `call:signal` and are relayed only between the chosen sockets. Use `call:resume` to rebind a selected device before its reconnect deadline. The gateway emits `call:ended` after the call reaches a terminal state.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | GET | `/calls/history?cursor=…` | Page through your outgoing and incoming calls |
 | GET | `/calls/:callId` | Get a call record as one of its participants |
 | GET | `/calls/ice` | Get configured ICE servers and temporary TURN credentials |
+| POST | `/calls` | Start an invitation that survives an offline recipient |
+| GET | `/calls/invitations` | Discover current incoming invitations |
+| GET | `/calls/:callId/invitation` | Check authoritative state before ringing or accepting |
+| POST | `/calls/:callId/{accept,decline,cancel,end,resume,connecting,connected}` | Apply an authorized call transition |
 
-Call records include `startedAt`, `acceptedAt`, `endedAt` and `endReason`. No call media, offers or ICE candidates are saved. A call attempt to an offline user appears in history with an `offline` reason. For TURN, configure `CALL_ICE_URLS` and a read-only `CALL_TURN_SECRET_FILE` on the API and the same secret on Coturn. The backend issues credentials for 10 minutes. See [Coturn's TURN REST authentication documentation](https://github.com/coturn/coturn/blob/master/man/man1/turnserver.1).
+Call records include `startedAt`, `acceptedAt`, `endedAt` and `endReason`. Existing records can contain the legacy `offline` reason. Call media, SDP offers and ICE candidates are ephemeral. Current clients can discover durable invitations after reconnect through `GET /v1/calls/invitations`. Always fetch `GET /v1/calls/{callId}/invitation` before ringing from a push or socket hint. Only `ringing` with a future `expiresAt` is actionable. See the [direct call lifecycle and retry rules](direct-calling.md) and [Coturn's TURN REST authentication documentation](https://github.com/coturn/coturn/blob/master/man/man1/turnserver.1).
 
 ## Reporting and administration
 

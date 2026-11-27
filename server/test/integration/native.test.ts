@@ -148,8 +148,19 @@ test("native clients recover messages and their positions after interruption and
     { content: "Private group message", clientMessageId: randomUUID() }, 201);
   assert.equal(groupMessage.conversationId, group.id);
 
+  const activeId = randomUUID(), pendingId = randomUUID();
+  await one.client.json("/calls", "POST", { callId: activeId, conversationId: direct.id, kind: "voice" }, 201);
+  await two.client.json(`/calls/${activeId}/accept`, "POST");
+  const four = await register("android");
+  const pendingDirect = await three.client.json("/conversations/direct", "POST", { userId: four.client.session!.user.id }, 201);
+  await three.client.json("/calls", "POST", { callId: pendingId, conversationId: pendingDirect.id, kind: "video" }, 201);
+
   await stop();
   await start();
+  await until(async () => (await two.client.json(`/calls/${activeId}/invitation`)).state === "failed");
+  assert.equal((await two.client.json(`/calls/${activeId}`)).endReason, "interrupted");
+  assert.deepEqual((await four.client.json("/calls/invitations")).map((call: { callId: string }) => call.callId), [pendingId]);
+  assert.equal((await four.client.json(`/calls/${pendingId}/decline`, "POST")).state, "declined");
   const reconnected = await two.client.connect();
   t.after(reconnected.close);
   assert.equal((await reconnected.ack("conversation:join", { conversationId: direct.id })).ok, true);

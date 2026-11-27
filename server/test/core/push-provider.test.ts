@@ -110,3 +110,19 @@ test("Firebase credential isolation compares principals even if their files are 
   assert.throws(() => requireSeparateFirebasePrincipals(copy, accountFile), /different service accounts/);
   assert.doesNotThrow(() => requireSeparateFirebasePrincipals(viewer, accountFile));
 });
+
+test("incoming call FCM is an expiring data-only wake-up and exposes no caller information", async () => {
+  const client = provider([response(200), response(200)]);
+  const callId = randomUUID();
+  for (const type of ["incoming_call", "missed_call"]) await client.service.send("synthetic-device-token", {
+    type, callId, senderName: "Private fixture", conversationId: randomUUID(), kind: "video",
+  }, new AbortController().signal, client.expiresAt);
+  const [incoming, missed] = client.requests.map(request => JSON.parse(String(request.body)).message);
+  assert.deepEqual(incoming.data, { type: "incoming_call", callId });
+  assert.equal(incoming.notification, undefined);
+  assert.equal(incoming.android.notification, undefined);
+  assert.ok(Number.parseInt(incoming.android.ttl) <= 45);
+  assert.deepEqual(missed.data, { type: "missed_call", callId });
+  assert.equal(missed.android.notification.tag, callId);
+  assert.equal(missed.notification.title, "Missed call");
+});

@@ -599,6 +599,50 @@
         ]
       }
     },
+    "call:resume": {
+      "payload": {
+        "type": "object",
+        "properties": {
+          "callId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "callId"
+        ]
+      },
+      "acknowledgement": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": true
+              }
+            },
+            "required": [
+              "ok"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ok",
+              "error"
+            ]
+          }
+        ]
+      }
+    },
     "call:end": {
       "payload": {
         "type": "object",
@@ -714,6 +758,18 @@
       "$ref": "#/$defs/CallInvitation"
     },
     "call:accepted": {
+      "type": "object",
+      "properties": {
+        "callId": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "callId"
+      ]
+    },
+    "call:resumed": {
       "type": "object",
       "properties": {
         "callId": {
@@ -1764,6 +1820,116 @@
         "conversationId",
         "callerId",
         "kind"
+      ]
+    },
+    "DirectCallState": {
+      "anyOf": [
+        {
+          "const": "initiated"
+        },
+        {
+          "const": "ringing"
+        },
+        {
+          "const": "accepted"
+        },
+        {
+          "const": "connecting"
+        },
+        {
+          "const": "connected"
+        },
+        {
+          "const": "declined"
+        },
+        {
+          "const": "busy"
+        },
+        {
+          "const": "canceled"
+        },
+        {
+          "const": "missed"
+        },
+        {
+          "const": "expired"
+        },
+        {
+          "const": "ended"
+        },
+        {
+          "const": "failed"
+        }
+      ]
+    },
+    "DirectCallPush": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "anyOf": [
+            {
+              "const": "incoming_call"
+            },
+            {
+              "const": "missed_call"
+            }
+          ]
+        },
+        "callId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "callId"
+      ]
+    },
+    "DirectCallInvitationView": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/CallInvitation"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "recipientId": {
+              "type": "string"
+            },
+            "state": {
+              "$ref": "#/$defs/DirectCallState"
+            },
+            "expiresAt": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "const": null
+                }
+              ]
+            },
+            "reconnectUntil": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "const": null
+                }
+              ]
+            },
+            "selectedDevice": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "recipientId",
+            "state",
+            "expiresAt",
+            "reconnectUntil",
+            "selectedDevice"
+          ]
+        }
       ]
     },
     "CallSignal": {

@@ -600,7 +600,8 @@ test("Google replay-claim and signup-grant contention return a retryable respons
   let finishedWhileLocked: boolean;
   try {
     await waitForLockWaiters(pid, 2);
-    finishedWhileLocked = await Promise.race([responses.then(() => true), delay(5_500, false, { ref: false })]);
+    // PostgreSQL and Node measure time in different runtimes. The watchdog only releases the fixture lock on failure.
+    finishedWhileLocked = await Promise.race([responses.then(() => true), delay(9_000, false, { ref: false })]);
   } finally {
     release.resolve();
     await blocker;

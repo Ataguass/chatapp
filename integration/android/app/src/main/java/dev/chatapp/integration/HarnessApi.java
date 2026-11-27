@@ -110,6 +110,19 @@ final class HarnessApi {
         authed("/push/tokens/current", "PUT", new JSONObject().put("token", token));
     }
 
+    JSONObject callState(String id) throws Exception {
+        return authed("/calls/" + UUID.fromString(id) + "/invitation", "GET", null);
+    }
+
+    JSONObject startCall(String id, String conversation, String kind) throws Exception {
+        return authed("/calls", "POST", new JSONObject().put("callId", UUID.fromString(id).toString())
+            .put("conversationId", UUID.fromString(conversation).toString()).put("kind", kind));
+    }
+
+    JSONObject callAction(String id, String action) throws Exception {
+        return authed("/calls/" + UUID.fromString(id) + "/" + action, "POST", null);
+    }
+
     String currentDevice() throws Exception {
         JSONObject current = store.session();
         if (current == null) throw new Failure(401);

@@ -33,6 +33,7 @@ import { createStoriesRouter } from "./modules/stories/router.ts";
 import type { StoryService } from "./modules/stories/service.ts";
 import type { PrivateMedia } from "./infrastructure/private-upload.ts";
 import { createCallsRouter } from "./modules/calls/router.ts";
+import type { CallLifecycle } from "./modules/calls/lifecycle.ts";
 import type { CallHistory } from "./modules/calls/history.ts";
 import type { readIceSettings } from "./modules/calls/ice.ts";
 import { createAdminRouter, createReportsRouter } from "./modules/admin/router.ts";
@@ -53,7 +54,7 @@ type ApiServices = {
   presence?: PresenceService;
   stories?: StoryService;
   media?: PrivateMedia;
-  calls?: { history: CallHistory; ice: ReturnType<typeof readIceSettings> };
+  calls?: { history: CallHistory; ice: ReturnType<typeof readIceSettings>; lifecycle?: CallLifecycle };
   admin?: { service: AdminService; ids: ReadonlySet<string> };
   conversations: ConversationService;
   messages: MessageService;
@@ -129,7 +130,7 @@ export function createApp(ready: () => Promise<boolean>, log: Logger, api?: ApiS
     app.use("/v1/push", createNotificationsRouter(api.auth, api.notifications));
     app.use("/v1/users", createUsersRouter(api.auth, api.users, api.devices, api.publishDeviceRevoked, api.publishBlock));
     if (api.stories) app.use("/v1/stories", createStoriesRouter(api.auth, api.stories));
-    if (api.calls) app.use("/v1/calls", createCallsRouter(api.auth, api.calls.history, api.calls.ice));
+    if (api.calls) app.use("/v1/calls", createCallsRouter(api.auth, api.calls.history, api.calls.ice, api.calls.lifecycle));
     if (api.admin) {
       app.use("/v1/reports", createReportsRouter(api.auth, api.admin.service));
       if (api.media) app.use("/v1/admin", createAdminRouter(api.auth, api.admin, api.media, ready));

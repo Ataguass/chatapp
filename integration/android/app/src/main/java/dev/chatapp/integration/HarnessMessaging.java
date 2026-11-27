@@ -11,7 +11,9 @@ import android.net.Uri;
 import android.os.Build;
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
+import java.time.Instant;
 import java.util.UUID;
+import org.json.JSONObject;
 
 public final class HarnessMessaging extends FirebaseMessagingService {
     @Override public void onNewToken(String token) {
@@ -20,9 +22,56 @@ public final class HarnessMessaging extends FirebaseMessagingService {
     }
 
     @Override public void onMessageReceived(RemoteMessage message) {
+        String type = message.getData().get("type");
+        if ("incoming_call".equals(type) || "missed_call".equals(type)) {
+            try { verifyCallAndNotify(this, new HarnessApi(this), type, message.getData().get("callId")); }
+            catch (Exception ignored) { /* A push hint without current state cannot display an incoming call. */ }
+            return;
+        }
         Intent tap = routeIntent(this, message.getData().get("type"), message.getData().get("conversationId"),
             message.getData().get("messageId"));
         post(this, tap);
+    }
+
+    static Intent callRoute(Context context, String id) {
+        if (id == null) return null;
+        try {
+            String callId = UUID.fromString(id).toString();
+            return new Intent(context, HarnessActivity.class).setAction(Intent.ACTION_VIEW)
+                .setData(Uri.parse("chatapp-harness://call/" + callId)).putExtra("callId", callId);
+        } catch (IllegalArgumentException error) { return null; }
+    }
+
+    static String tappedCall(Intent intent) {
+        if (intent == null) return null;
+        String id = intent.getStringExtra("callId");
+        try { return id == null ? null : UUID.fromString(id).toString(); }
+        catch (IllegalArgumentException error) { return null; }
+    }
+
+    static boolean verifyCallAndNotify(Context context, HarnessApi api, String type, String id) throws Exception {
+        Intent tap = callRoute(context, id);
+        if (tap == null) return false;
+        JSONObject call = api.callState(id);
+        boolean incoming = "incoming_call".equals(type);
+        String state = call.getString("state");
+        long remaining = incoming && !call.isNull("expiresAt")
+            ? Instant.parse(call.getString("expiresAt")).toEpochMilli() - System.currentTimeMillis() : 0;
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (incoming ? !"ringing".equals(state) || remaining <= 0 :
+                !"missed_call".equals(type) || !("missed".equals(state) || "expired".equals(state))) {
+            manager.cancel(id, 1);
+            return false;
+        }
+        if (!mayNotify(context)) return false;
+        PendingIntent target = PendingIntent.getActivity(context, 0, tap,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder notification = new Notification.Builder(context, HarnessApp.CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_info).setContentTitle(incoming ? "Incoming call" : "Missed call")
+            .setContentText("Open Chatapp to check call status").setAutoCancel(true).setContentIntent(target);
+        if (incoming) notification.setTimeoutAfter(remaining);
+        manager.notify(id, 1, notification.build());
+        return true;
     }
 
     static boolean post(Context context, Intent tap) {

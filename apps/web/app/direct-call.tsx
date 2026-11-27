@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Socket } from "socket.io-client";
-import type { CallIceConfiguration, CallInvitation, CallKind, CallSignal } from "@messaging/contracts";
+import type { CallIceConfiguration, CallInvitation, CallKind, CallSignal, DirectCallInvitationView } from "@messaging/contracts";
 import { api } from "../lib/client-api";
 
 type Phase = "incoming" | "preparing" | "ringing" | "connecting" | "connected";
@@ -114,11 +114,13 @@ export function useDirectCall(socket: Socket | null, userId: string | undefined,
         clearTimeout(call.timer);
         call.phase = "connected";
         update(call);
+        void api(`calls/${call.callId}/connected`, { method: "POST" }).catch(() => {});
       } else if (peer.connectionState === "failed") finish(call, "Couldn't connect the call.");
       else if (peer.connectionState === "disconnected") {
         call.phase = "connecting";
         update(call);
         waitForMedia(call);
+        void api(`calls/${call.callId}/connecting`, { method: "POST" }).catch(() => {});
       }
     };
     update(call);
@@ -163,11 +165,19 @@ export function useDirectCall(socket: Socket | null, userId: string | undefined,
 
   useEffect(() => {
     if (!socket) return;
-    function onIncoming(invitation: CallInvitation) {
+    let pending: string | undefined;
+    async function onIncoming(invitation: CallInvitation) {
       if (active.current || !socket) return;
-      const call: RunningCall = { ...invitation, phase: "incoming", socket, pendingIce: [], processing: Promise.resolve() };
-      active.current = call;
-      update(call);
+      pending = invitation.callId;
+      try {
+        const current = await api<DirectCallInvitationView>(`calls/${invitation.callId}/invitation`);
+        if (pending !== invitation.callId || active.current || !socket.connected || current.state !== "ringing" ||
+            !current.expiresAt || Date.parse(current.expiresAt) <= Date.now()) return;
+        const call: RunningCall = { ...invitation, phase: "incoming", socket, pendingIce: [], processing: Promise.resolve() };
+        active.current = call;
+        update(call);
+      } catch { /* The socket hint alone cannot start ringing. */ }
+      finally { if (pending === invitation.callId) pending = undefined; }
     }
     async function onAccepted({ callId }: { callId: string }) {
       const call = active.current;
@@ -202,10 +212,12 @@ export function useDirectCall(socket: Socket | null, userId: string | undefined,
       }).catch(() => finish(call, "Couldn't connect the call."));
     }
     function onEnded({ callId, reason }: { callId: string; reason: string }) {
+      if (pending === callId) pending = undefined;
       const call = active.current;
       if (call?.callId === callId) finish(call, reason, false);
     }
     function onDisconnect() {
+      pending = undefined;
       const call = active.current;
       if (call) finish(call, "disconnected", false);
     }

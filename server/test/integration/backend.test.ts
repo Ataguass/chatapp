@@ -16,6 +16,8 @@ import { createAdminService } from "../../src/modules/admin/service.ts";
 import { createAccountLifecycle } from "../../src/modules/auth/account-lifecycle.ts";
 import { createAuthService } from "../../src/modules/auth/service.ts";
 import { createCallHistory } from "../../src/modules/calls/history.ts";
+import { createCallLifecycle } from "../../src/modules/calls/lifecycle.ts";
+import { createCallPushWorker, enqueueCallPush } from "../../src/modules/calls/push.ts";
 import { createConversationService } from "../../src/modules/conversations/service.ts";
 import { createAttachmentService } from "../../src/modules/messages/attachments.ts";
 import { createMessageService } from "../../src/modules/messages/service.ts";
@@ -35,7 +37,8 @@ const media = createPrivateMedia(storage, limits, () => db.mediaPolicy.findMany(
 const auth = createAuthService(db);
 const messages = createMessageService(db, enqueueMessagePush);
 const conversations = createConversationService(db);
-const callHistory = createCallHistory(db, () => {});
+const callHistory = createCallHistory(db);
+const callLifecycle = createCallLifecycle(db, messages, (call, previous) => realtime.publishCall(call, previous), enqueueCallPush);
 const iceSecret = "a-disposable-test-turn-credential-secret";
 const presence = createPresenceService(db, userId => realtime.sockets.adapter.rooms.has(`user:${userId}`));
 const adminIds = new Set<string>();
@@ -43,7 +46,8 @@ const app = createApp(async () => true, () => {}, {
   auth, conversations, messages, media, attachments: createAttachmentService(db, messages, media),
   users: createUserService(db), devices: createDeviceService(db), stories: createStoryService(db, media),
   notifications: createNotificationService(db, {}, () => {}),
-  calls: { history: callHistory, ice: { stunUrls: ["stun:example.test"], turnUrls: ["turn:example.test"], secret: iceSecret } },
+  calls: { history: callHistory, lifecycle: callLifecycle,
+    ice: { stunUrls: ["stun:example.test"], turnUrls: ["turn:example.test"], secret: iceSecret } },
   admin: { ids: adminIds, service: createAdminService(db, messages, limits) },
   authControls: {
     account: createAccountLifecycle(db), throttle: async () => 0,
@@ -62,7 +66,7 @@ const app = createApp(async () => true, () => {}, {
   },
 });
 const server = createServer(app);
-const realtime = createRealtimeGateway(server, { auth, messages, callHistory, presence }, [], () => {});
+const realtime = createRealtimeGateway(server, { auth, messages, callLifecycle, presence }, [], () => {});
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const address = server.address();
@@ -73,7 +77,6 @@ const password = "unique integration passphrase";
 
 after(async () => {
   await new Promise<void>(resolve => { void realtime.close(() => resolve()); });
-  await callHistory.flush();
   const chats = await db.conversation.findMany({ where: { members: { some: { userId: { in: actors } } } }, select: { id: true } });
   const ids = chats.map(chat => chat.id);
   await db.message.deleteMany({ where: { conversationId: { in: ids } } });
@@ -303,7 +306,8 @@ test("account deletion removes personal records and preserves the other member's
   const kept = (await messages.send(id, peer.id, { content: "Peer keeps this", clientMessageId: randomUUID() })).message;
   const story = await payload(await request("/stories/media", owner.token, upload(randomUUID())), 201);
   const callId = randomUUID();
-  await callHistory.begin({ id: callId, conversationId: id, callerId: owner.id, recipientId: peer.id, kind: "voice" }, false);
+  await db.directCall.create({ data: { id: callId, conversationId: id, callerId: owner.id, recipientId: peer.id,
+    kind: "voice", state: "missed", endReason: "offline", endedAt: new Date() } });
   const start = await payload(await request(`${chat}/sync`, peer.token), 200);
   assert.equal((await request("/auth/account", owner.token, json("DELETE", { username: owner.username, password }))).status, 204);
   assert.equal((await request("/auth/me", owner.token)).status, 401);
@@ -650,12 +654,33 @@ test("socket expiry disconnects at the access deadline and an expired snapshot c
   try {
     await waitForLockHeldBy(pid);
     await socket.closed();
+    // A socket timer can fire before the database clock reaches the same deadline in Docker Desktop.
+    const waitUntil = performance.now() + 3_000;
+    const expires = new Date(deadlineContext.accessExpiresAt);
+    for (;;) {
+      const [{ expired }] = await db.$queryRaw<{ expired: boolean }[]>`SELECT clock_timestamp() >= ${expires} AS expired`;
+      if (expired) break;
+      assert.ok(performance.now() < waitUntil, "PostgreSQL did not observe the access deadline while the writer was blocked");
+      await pause(20);
+    }
   } finally { release.resolve(); }
   await hold;
   await during;
   await assert.rejects(messages.send(group.id, member.id,
     { clientMessageId: randomUUID(), content: "Expired session" }, undefined, context), { code: "unauthorized" });
   assert.equal(realtime.sockets.adapter.rooms.has(`conversation:${group.id}`), false);
+});
+
+test("a previously authenticated snapshot cannot outlive a shorter stored session deadline", async t => {
+  const owner = await actor(), member = await actor();
+  const group = await conversations.createGroup(owner.id, "Current expiry", [member.id]);
+  const snapshot = await auth.authenticate(member.token);
+  const expiresAt = new Date(Date.now() + 30_000);
+  await db.userSession.update({ where: { id: snapshot.sessionId }, data: { accessExpiresAt: expiresAt } });
+  t.mock.timers.enable({ apis: ["Date"], now: expiresAt.getTime() + 1 });
+  await assert.rejects(auth.checkSession(snapshot), { code: "unauthorized" });
+  await assert.rejects(messages.send(group.id, member.id, { clientMessageId: randomUUID(), content: "Synthetic stale write" },
+    undefined, snapshot), { code: "unauthorized" });
 });
 
 test("committed REST messages still reach authorized Socket.IO recipients", async t => {
@@ -686,6 +711,108 @@ test("room fanout serves the new bearer and excludes a socket with the rotated b
   await assert.rejects(oldSocket.event("message:new"), /Timed out waiting/);
 });
 
+test("offline invitations are durable and concurrent acceptance selects exactly one device", async () => {
+  const caller = await actor(), recipient = await actor(), outsider = await actor();
+  const { conversation: { id } } = await conversations.openDirect(caller.id, { userId: recipient.id });
+  const otherDevice = await auth.login({ username: recipient.username, password, platform: "android", deviceName: "Other call device" });
+  const callId = randomUUID();
+  const command = { callId, conversationId: id, kind: "voice" };
+  const attempts = await Promise.all([0, 1].map(() => request("/calls", caller.token, json("POST", command))));
+  assert.deepEqual(attempts.map(response => response.status).sort(), [200, 201]);
+  const first = await payload(await request(`/calls/${callId}/invitation`, recipient.token), 200);
+  assert.equal(first.state, "ringing");
+  assert.equal((await request(`/calls/${callId}/invitation`, outsider.token)).status, 404);
+  assert.equal((await request(`/calls/${callId}/accept`, caller.token, { method: "POST" })).status, 403);
+  const results = await Promise.all([recipient.token, otherDevice.accessToken].map(token =>
+    request(`/calls/${callId}/accept`, token, { method: "POST" })));
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+  const winner = results[0].ok ? recipient.token : otherDevice.accessToken;
+  assert.equal((await payload(await request(`/calls/${callId}/accept`, winner, { method: "POST" }), 200)).state, "accepted");
+  await payload(await request(`/calls/${callId}/end`, winner, { method: "POST" }), 200);
+  assert.equal((await payload(await request(`/calls/${callId}/end`, winner, { method: "POST" }), 200)).state, "ended");
+});
+
+test("opposite call starts reserve both participants and cancellation races against acceptance", async () => {
+  const caller = await actor(), recipient = await actor();
+  const { conversation: { id } } = await conversations.openDirect(caller.id, { userId: recipient.id });
+  const starts = await Promise.all([caller, recipient].map(async participant => payload(await request("/calls", participant.token,
+    json("POST", { callId: randomUUID(), conversationId: id, kind: "voice" })), 201)));
+  assert.deepEqual(starts.map(call => call.state).sort(), ["busy", "ringing"]);
+  const winner = starts.find(call => call.state === "ringing");
+  const one = winner.callerId === caller.id ? caller : recipient, two = one === caller ? recipient : caller;
+  const result = await Promise.all([request(`/calls/${winner.callId}/cancel`, one.token, { method: "POST" }),
+    request(`/calls/${winner.callId}/accept`, two.token, { method: "POST" })]);
+  assert.deepEqual(result.map(response => response.status).sort(), [200, 409]);
+  const row = await payload(await request(`/calls/${winner.callId}/invitation`, two.token), 200);
+  assert.equal(row.state, result[0].ok ? "canceled" : "accepted");
+});
+
+test("delayed call wake-ups suppress canceled and expired ringing and retain missed calls", async () => {
+  const caller = await actor(), recipient = await actor();
+  const { conversation: { id } } = await conversations.openDirect(caller.id, { userId: recipient.id });
+  const recipientContext = await auth.authenticate(recipient.token);
+  const token = randomUUID();
+  await createNotificationService(db, {}, () => {}).register(recipientContext, token);
+  const calls = async () => payload(await request("/calls", caller.token,
+    json("POST", { callId: randomUUID(), conversationId: id, kind: "voice" })), 201);
+  const canceled = await calls();
+  await payload(await request(`/calls/${canceled.callId}/cancel`, caller.token, { method: "POST" }), 200);
+  const expired = await calls();
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const expire = db.$transaction(async tx => {
+    await tx.directCall.update({ where: { id: expired.callId }, data: { expiresAt: new Date(0) } });
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  });
+  const pid = await locked.promise;
+  const accept = request(`/calls/${expired.callId}/accept`, recipient.token, { method: "POST" });
+  try { await waitForLockHeldBy(pid); } finally { release.resolve(); }
+  await expire;
+  assert.equal((await accept).status, 409);
+  assert.equal((await payload(await request(`/calls/${expired.callId}/invitation`, recipient.token), 200)).state, "expired");
+  const sent: unknown[] = [];
+  const worker = createCallPushWorker(db, async (currentToken, data) => {
+    assert.equal(currentToken, token);
+    sent.push(data);
+    return { status: "sent" };
+  }, () => false, () => {});
+  try {
+    await worker.sweep();
+    assert.deepEqual(sent, [{ type: "missed_call", callId: expired.callId }]);
+  } finally { await worker.close(); }
+});
+
+test("explicit socket resume rebinds the selected device and call maintenance terminates revoked sessions", async t => {
+  const caller = await actor(), recipient = await actor();
+  const { conversation: { id } } = await conversations.openDirect(caller.id, { userId: recipient.id });
+  const from = await connect(caller.token), first = await connect(recipient.token);
+  t.after(from.close);
+  t.after(first.close);
+  const callId = randomUUID();
+  assert.equal((await from.ack("call:start", { callId, conversationId: id, kind: "voice" })).ok, true);
+  await first.event("call:incoming").catch(error => { throw new Error("Initial incoming event missing", { cause: error }); });
+  assert.equal((await first.ack("call:accept", { callId })).ok, true);
+  await from.event("call:accepted").catch(error => { throw new Error("Acceptance event missing", { cause: error }); });
+  const closed = first.closed();
+  first.close();
+  await closed;
+  const resume = await connect(recipient.token);
+  t.after(resume.close);
+  assert.equal((await resume.ack("call:resume", { callId })).ok, true);
+  assert.equal((await from.event("call:resumed").catch(error => { throw new Error("Resume event missing", { cause: error }); })).callId, callId);
+  from.emit("call:signal", { callId, signal: { description: { type: "offer", sdp: "restart-offer" } } });
+  assert.equal((await resume.event("call:signal").catch(error => { throw new Error("Signal on resumed socket missing", { cause: error }); })).signal.description.sdp, "restart-offer");
+  assert.equal((await request("/auth/logout", recipient.token, { method: "POST" })).status, 204);
+  for (let attempt = 0; attempt < 15; attempt++) {
+    await callLifecycle.sweep();
+    if ((await db.directCall.findUniqueOrThrow({ where: { id: callId } })).endedAt) break;
+    await pause(20);
+  }
+  assert.equal((await from.event("call:ended").catch(error => { throw new Error("Terminal revocation event missing", { cause: error }); })).reason, "unavailable");
+  assert.equal((await payload(await request(`/calls/${callId}/invitation`, caller.token), 200)).state, "failed");
+});
+
 test("authenticated direct call events persist call history and blocking ends the selected call", async t => {
   const caller = await actor(), recipient = await actor(), outsider = await actor();
   const { conversation: { id } } = await conversations.openDirect(caller.id, { userId: recipient.id });
@@ -708,7 +835,6 @@ test("authenticated direct call events persist call history and blocking ends th
   assert.equal(online.find(item => item.userId === recipient.id).online, true);
   assert.equal((await request(`/users/${caller.id}/block`, recipient.token, { method: "POST" })).status, 204);
   assert.equal((await callerSocket.event("call:ended")).reason, "unavailable");
-  await callHistory.flush();
   assert.equal((await payload(await request("/calls/history", caller.token), 200)).calls[0].endReason, "unavailable");
   const ice = await payload(await request("/calls/ice", recipient.token), 200);
   const turn = ice.iceServers[1];
