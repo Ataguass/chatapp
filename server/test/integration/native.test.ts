@@ -159,8 +159,24 @@ test("native clients recover messages and their positions after interruption and
   const pendingDirect = await three.client.json("/conversations/direct", "POST", { userId: four.client.session!.user.id }, 201);
   await three.client.json("/calls", "POST", { callId: pendingId, conversationId: pendingDirect.id, kind: "video" }, 201);
 
+  const storyUpload = await one.client.request("/stories/media", "POST",
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/1eoAAAAASUVORK5CYII=", "base64"),
+    { "Content-Type": "image/png", "X-File-Name": "restart.png", "X-Client-Message-Id": randomUUID() });
+  assert.equal(storyUpload.status, 201);
+  const story = await storyUpload.json();
+  const storyMedia = story.media.downloadPath.replace(/^\/v1/, "");
+  assert.equal((await one.client.request(storyMedia)).status, 200);
+  await db.$executeRaw`UPDATE stories SET expires_at = clock_timestamp() - interval '10 minutes' WHERE id = ${story.id}::uuid`;
+  assert.equal((await one.client.request(storyMedia)).status, 404);
+  const beforeRestart = await db.story.findUniqueOrThrow({ where: { id: story.id }, select: { storageKey: true } });
+  assert.ok(beforeRestart.storageKey);
+
   await stop();
   await start();
+  for (const method of ["GET", "HEAD"]) {
+    const denied = await one.client.request(storyMedia, method, undefined, { Range: "bytes=0-1" });
+    assert.equal(denied.status, 404);
+  }
   await until(async () => (await two.client.json(`/calls/${activeId}/invitation`)).state === "failed");
   assert.equal((await two.client.json(`/calls/${activeId}`)).endReason, "interrupted");
   assert.deepEqual((await four.client.json("/calls/invitations")).map((call: { callId: string }) => call.callId), [pendingId]);

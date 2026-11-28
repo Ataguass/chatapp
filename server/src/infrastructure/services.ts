@@ -42,6 +42,9 @@ export function openServices(config: ReturnType<typeof settings>, log: Logger, p
           FROM pg_roles WHERE rolname = current_user`;
         if (!role?.safe) throw new Error("Database runtime role is privileged");
       }
+      const [storyExpiry] = await db.$queryRaw<{ singleton: boolean }[]>`
+        SELECT singleton FROM story_expiry_floor WHERE singleton`;
+      if (!storyExpiry) throw new Error("Story expiry state is missing");
       await db.$queryRaw`SELECT messages.position, users.deleted_at, users.push_enabled, conversation_members.push_muted
         FROM users, messages, conversation_members, account_recovery_codes,
         pending_media_deletions, conversation_sync_state, conversation_message_changes,

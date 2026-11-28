@@ -7,7 +7,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { createApp } from "../../src/app.ts";
 import { settings } from "../../src/config/settings.ts";
 import { createMediaCleanup } from "../../src/infrastructure/media-cleanup.ts";
@@ -332,16 +332,178 @@ test("story expiry follows PostgreSQL despite a backward application clock and p
 });
 
 test("an expired story stays expired when a later PostgreSQL clock sample moves backward", async () => {
-  const expiresAt = new Date("2026-01-01T12:00:00Z");
-  const samples = [expiresAt, new Date(expiresAt.getTime() - 60_000)];
-  const service = createStoryService({
-    story: { findFirst: async () => ({ expiresAt }) },
-    $queryRaw: async () => [{ now: samples.shift() }],
-  } as unknown as PrismaClient, media);
-  for (let i = 0; i < 2; i++) {
-    await assert.rejects(service.get(randomUUID(), randomUUID()), { status: 404, code: "story_not_found" });
-  }
+  const { author, story, expiresAt } = await storyAtExpiryBoundary();
+  let sample = new Date(expiresAt.getTime() - 1);
+  const service = createStoryService(withStoryClock(() => sample), media);
+  assert.equal((await service.get(story.id, author.id)).id, story.id);
+  assert.equal((await service.open(story.id, author.id)).contentType, "image/png");
+  sample = expiresAt;
+  await assert.rejects(service.get(story.id, author.id), { status: 404, code: "story_not_found" });
+  sample = new Date(expiresAt.getTime() - 60_000);
+  await assert.rejects(service.get(story.id, author.id), { status: 404, code: "story_not_found" });
+});
+
+async function storyAtExpiryBoundary() {
+  const author = await actor();
+  const story = await payload(await request("/stories/media", author.token, upload(randomUUID())), 201);
+  const [{ expiresAt, storageKey }] = await db.$queryRaw<{ expiresAt: Date; storageKey: string }[]>`
+    UPDATE stories
+    SET expires_at = (SELECT GREATEST(clock_timestamp(), expired_through) FROM story_expiry_floor WHERE singleton)
+      + interval '1 second'
+    WHERE id = ${story.id}::uuid RETURNING expires_at AS "expiresAt", storage_key AS "storageKey"`;
+  return { author, story, expiresAt, storageKey };
+}
+
+function withStoryClock(sample: () => Date) {
+  const withClock = (client: Prisma.TransactionClient) => new Proxy(client, {
+    get(target, key, receiver) {
+      if (key !== "$queryRaw") return Reflect.get(target, key, receiver);
+      return (parts: TemplateStringsArray, ...values: unknown[]) => {
+        const query = Prisma.sql(parts, ...values);
+        const fragments = [...query.strings];
+        const index = fragments.findIndex(part => part.includes("clock_timestamp()"));
+        if (index === -1) return target.$queryRaw(query);
+        fragments.splice(index, 1, ...fragments[index].split("clock_timestamp()"));
+        return target.$queryRaw(Prisma.sql(fragments, ...values.slice(0, index), sample(), ...values.slice(index)));
+      };
+    },
+  });
+  return new Proxy(db, {
+    get(target, key, receiver) {
+      if (key === "$transaction") return (run: (client: Prisma.TransactionClient) => Promise<unknown>) =>
+        target.$transaction(tx => run(withClock(tx)));
+      return Reflect.get(withClock(target), key, receiver);
+    },
+  });
+}
+
+test("a recorded story expiry keeps metadata and private media closed after a service restart and a backward database clock sample", async () => {
+  const { author, story, expiresAt, storageKey } = await storyAtExpiryBoundary();
+  const service = createStoryService(withStoryClock(() => expiresAt), media);
+  await assert.rejects(service.open(story.id, author.id), { status: 404, code: "story_media_not_found" });
+  assert.equal((await db.storyExpiryFloor.findUniqueOrThrow({ where: { singleton: true } })).expiredThrough.getTime(), expiresAt.getTime());
+
+  const restarted = createStoryService(withStoryClock(() => new Date(expiresAt.getTime() - 60_000)), media);
+  await assert.rejects(restarted.get(story.id, author.id), { status: 404, code: "story_not_found" });
+  await assert.rejects(restarted.open(story.id, author.id), { status: 404, code: "story_media_not_found" });
+  assert.ok(!(await restarted.feed(author.id)).stories.some(entry => entry.id === story.id));
+  assert.ok((await readdir(storage)).includes(storageKey));
+});
+
+test("a view that crosses the exact expiry boundary rolls back its insert and persists the deadline", async () => {
+  const { author, story, expiresAt } = await storyAtExpiryBoundary();
+  const viewer = await actor();
+  await payload(await request("/stories/privacy", author.token, json("PATCH", { visibility: "everyone", userIds: [] })), 200);
+  const before = new Date(expiresAt.getTime() - 1);
+  const samples = [before, expiresAt];
+  const service = createStoryService(withStoryClock(() => {
+    const time = samples.shift();
+    assert.ok(time);
+    return time;
+  }), media);
+  await assert.rejects(service.markViewed(story.id, viewer.id), { status: 404, code: "story_not_found" });
   assert.equal(samples.length, 0);
+  assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 0);
+  assert.equal((await db.storyExpiryFloor.findUniqueOrThrow({ where: { singleton: true } })).expiredThrough.getTime(), expiresAt.getTime());
+  const restarted = createStoryService(withStoryClock(() => before), media);
+  await assert.rejects(restarted.open(story.id, viewer.id), { status: 404, code: "story_media_not_found" });
+});
+
+test("story views classify Prisma transaction expiry and preserve unexpected failures", async () => {
+  const error = new Prisma.PrismaClientKnownRequestError("fixture", { code: "P2028", clientVersion: Prisma.prismaVersion.client });
+  const unexpected = new Error("unexpected fixture");
+  let failure: Error = error;
+  const events: unknown[] = [];
+  const service = createStoryService({
+    $transaction: async () => { throw failure; },
+  } as unknown as PrismaClient, media, (event, fields) => events.push({ event, ...fields }));
+  await assert.rejects(service.markViewed(randomUUID(), randomUUID()), { status: 503, code: "temporarily_unavailable" });
+  failure = unexpected;
+  await assert.rejects(service.markViewed(randomUUID(), randomUUID()), thrown => thrown === unexpected);
+  assert.deepEqual(events, [{ event: "story.view_retryable", reason: "prisma_transaction_timeout", prismaCode: "P2028" }]);
+});
+
+test("story view contention returns a retryable response and concurrent retries record only one view", { timeout: 20_000 }, async () => {
+  const author = await actor(), viewer = await actor();
+  await payload(await request("/stories/privacy", author.token, json("PATCH", { visibility: "everyone", userIds: [] })), 200);
+  const story = await payload(await request("/stories/media", author.token, upload(randomUUID())), 201);
+  const path = `/stories/${story.id}/views`;
+  const locked = Promise.withResolvers<number>();
+  const release = Promise.withResolvers<void>();
+  const holder = db.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${viewer.id}::uuid FOR UPDATE`;
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  }, { timeout: 15_000 });
+  try {
+    const pid = await locked.promise;
+    const pending = request(path, viewer.token, { method: "POST" });
+    await waitForLockHeldBy(pid);
+    const response = await pending;
+    assert.equal(response.status, 503, await response.text());
+    assert.equal(response.headers.get("retry-after"), "3");
+    assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 0);
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  const retries = await Promise.all(Array.from({ length: 6 }, () => request(path, viewer.token, { method: "POST" })));
+  assert.deepEqual(retries.map(response => response.status), [204, 204, 204, 204, 204, 204]);
+  assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 1);
+});
+
+test("story view insert contention returns a retryable response and rolls the write back", { timeout: 20_000 }, async () => {
+  const author = await actor(), viewer = await actor();
+  await payload(await request("/stories/privacy", author.token, json("PATCH", { visibility: "everyone", userIds: [] })), 200);
+  const story = await payload(await request("/stories/media", author.token, upload(randomUUID())), 201);
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const holder = db.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM stories WHERE id = ${story.id}::uuid FOR UPDATE`;
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  }, { timeout: 8_000 });
+  const path = `/stories/${story.id}/views`;
+  try {
+    const pid = await locked.promise;
+    const pending = request(path, viewer.token, { method: "POST" });
+    await waitForLockHeldBy(pid);
+    const response = await pending;
+    assert.equal(response.status, 503, await response.text());
+    assert.equal(response.headers.get("retry-after"), "3");
+    assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 0);
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  assert.equal((await request(path, viewer.token, { method: "POST" })).status, 204);
+  assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 1);
+});
+
+test("a view waiting on an account lock does not record a story that expires while waiting", async () => {
+  const author = await actor(), viewer = await actor();
+  await payload(await request("/stories/privacy", author.token, json("PATCH", { visibility: "everyone", userIds: [] })), 200);
+  const story = await payload(await request("/stories/media", author.token, upload(randomUUID())), 201);
+  const locked = Promise.withResolvers<number>(), release = Promise.withResolvers<void>();
+  const holder = db.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM users WHERE id = ${viewer.id}::uuid FOR UPDATE`;
+    const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+    locked.resolve(pid);
+    await release.promise;
+  }, { timeout: 8_000 });
+  const pid = await locked.promise;
+  const response = request(`/stories/${story.id}/views`, viewer.token, { method: "POST" });
+  try {
+    await waitForLockHeldBy(pid);
+    await db.$executeRaw`UPDATE stories SET expires_at = clock_timestamp() - interval '10 minutes' WHERE id = ${story.id}::uuid`;
+  } finally {
+    release.resolve();
+    await holder;
+  }
+  assert.equal((await response).status, 404);
+  assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 0);
+  assert.equal((await request(story.media.downloadPath.slice(3), viewer.token)).status, 404);
 });
 
 test("account deletion removes personal records and preserves the other member's messages", async () => {

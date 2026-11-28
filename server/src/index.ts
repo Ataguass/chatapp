@@ -1,4 +1,6 @@
 import { createServer } from "node:http";
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { createApp } from "./app.ts";
 import { settings } from "./config/settings.ts";
 import { log as writeLog } from "./infrastructure/log.ts";
@@ -38,6 +40,11 @@ import { createAdminService, systemAdminIds } from "./modules/admin/service.ts";
 
 function start() {
   const config = settings(process.env);
+  if (statSync(join(config.mediaStoragePath, ".restore-in-progress"), { throwIfNoEntry: false })) {
+    writeLog("server.restore_pending");
+    process.exitCode = 1;
+    return;
+  }
   const groupConfig = groupCallSettings(process.env);
   const profile = config.profileEnabled ? createPerformanceProfile() : undefined;
   const operations = createOperations(writeLog);
@@ -125,7 +132,7 @@ function start() {
     messages,
     attachments,
     media,
-    stories: createStoryService(services.db, media),
+    stories: createStoryService(services.db, media, log),
     calls: { history: callHistory, ice, lifecycle: callLifecycle },
     groupCalls: { lifecycle: groupCalls, limits: groupConfig.limits },
     admin: { service: createAdminService(services.db, messages, config.mediaLimits), ids: adminIds },

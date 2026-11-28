@@ -7,7 +7,8 @@ if [[ $# != 1 || ! $1 =~ ^chatapp-[a-z0-9][a-z0-9-]*$ ]]; then
 fi
 project=$1
 cd -- "$(dirname -- "$0")/../.."
-compose=(docker compose --project-name "$project" -f docker-compose.yml)
+compose=(docker compose --project-name "$project")
+if [[ -z ${COMPOSE_FILE:-} ]]; then compose+=(-f docker-compose.yml); fi
 if [[ -n $("${compose[@]}" ps --quiet api) ]]; then
   echo "Stop the API for $project before configuring database roles." >&2
   exit 1
@@ -80,6 +81,7 @@ DO $$ DECLARE item record; BEGIN
     ('message_push_jobs', 'SELECT, INSERT, UPDATE, DELETE'),
     ('push_tokens', 'SELECT, INSERT, UPDATE, DELETE'),
     ('stories', 'SELECT, INSERT, UPDATE, DELETE'),
+    ('story_expiry_floor', 'SELECT, UPDATE (expired_through)'),
     ('story_views', 'SELECT, INSERT, DELETE'),
     ('story_privacy', 'SELECT, INSERT, UPDATE, DELETE'),
     ('story_audience', 'SELECT, INSERT, DELETE'),

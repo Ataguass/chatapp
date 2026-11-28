@@ -2,6 +2,7 @@ import type { Dir } from "node:fs";
 import { lstat, opendir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { PrismaClient } from "@prisma/client";
+import { observeStoryExpirations } from "../modules/stories/expiry.ts";
 import type { Logger } from "./log.ts";
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -50,9 +51,11 @@ export function createMediaCleanup(db: PrismaClient, storagePath: string, log: L
   function sweep() {
     if (running) return running;
     running = (async () => {
+      const storyCutoff = await observeStoryExpirations(db);
       await db.$transaction(async tx => {
         const expired = await tx.$queryRaw<{ id: string; storageKey: string | null }[]>
-          `SELECT id, storage_key AS "storageKey" FROM stories WHERE expires_at <= CURRENT_TIMESTAMP
+          `SELECT id, storage_key AS "storageKey" FROM stories
+            WHERE expires_at <= ${storyCutoff}
             ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED`;
         if (!expired.length) return;
         await tx.story.deleteMany({ where: { id: { in: expired.map(row => row.id) } } });

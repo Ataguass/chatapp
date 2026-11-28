@@ -17,6 +17,7 @@ type Fields = {
   count?: number;
   signal?: string;
   reason?: string;
+  prismaCode?: string;
 };
 
 export type Logger = (event: string, fields?: Fields) => void;

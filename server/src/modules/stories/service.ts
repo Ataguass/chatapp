@@ -1,8 +1,10 @@
 import { Prisma, type PrismaClient } from "@prisma/client";
 import type { PublicStory, StoryPrivacy } from "@messaging/contracts";
 import type { PrivateMedia, StoredMedia, UploadBody } from "../../infrastructure/private-upload.ts";
+import type { Logger } from "../../infrastructure/log.ts";
 import { lockActiveAccount } from "../auth/account-lock.ts";
 import { HttpError } from "../auth/service.ts";
+import { observeStoryExpirations, recordStoryExpiry, storyTime } from "./expiry.ts";
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const storyLifetimeMs = 24 * 60 * 60 * 1000;
@@ -57,18 +59,18 @@ function requireStoryId(id: string) {
   if (!uuid.test(id)) throw new HttpError(400, "invalid_story_id");
 }
 
-export function createStoryService(db: PrismaClient, media: PrivateMedia) {
-  let latestDatabaseTime = -Infinity;
+class ExpiredStory extends HttpError {
+  readonly deadline: Date;
 
-  async function databaseTime(client: Pick<Prisma.TransactionClient, "$queryRaw">) {
-    const [{ now }] = await client.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
-    // Once this process has observed expiry, a backward wall-clock step cannot reopen a story.
-    latestDatabaseTime = Math.max(latestDatabaseTime, now.getTime());
-    return latestDatabaseTime;
+  constructor(deadline: Date, publishing = false) {
+    super(publishing ? 409 : 404, publishing ? "story_expired" : "story_not_found");
+    this.deadline = deadline;
   }
+}
 
-  async function isExpired(client: Pick<Prisma.TransactionClient, "$queryRaw">, story: { expiresAt: Date }) {
-    return story.expiresAt.getTime() <= await databaseTime(client);
+export function createStoryService(db: PrismaClient, media: PrivateMedia, log: Logger = () => {}) {
+  async function isExpired(story: { expiresAt: Date }) {
+    return story.expiresAt <= await observeStoryExpirations(db);
   }
 
   return {
@@ -79,7 +81,7 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
       const key = { userId_clientId: { userId, clientId } };
       const prior = await db.story.findUnique({ where: key, include: storyInclude(userId) });
       if (prior) {
-        if (await isExpired(db, prior)) throw new HttpError(409, "story_expired");
+        if (await isExpired(prior)) throw new HttpError(409, "story_expired");
         return { story: view(prior), created: false };
       }
       const publish = async (file?: StoredMedia) => {
@@ -88,13 +90,13 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
             if (!await lockActiveAccount(tx, userId)) throw new HttpError(401, "unauthorized");
             const same = await tx.story.findUnique({ where: key, include: storyInclude(userId) });
             if (same) {
-              if (await isExpired(tx, same)) throw new HttpError(409, "story_expired");
+              if (same.expiresAt <= await storyTime(tx)) throw new ExpiredStory(same.expiresAt, true);
               return { story: view(same), created: false };
             }
-            const createdAt = await databaseTime(tx);
+            const createdAt = await storyTime(tx);
             const row = await tx.story.create({ data: {
               userId, clientId, text: caption, kind: file ? file.category === "image" ? "image" : "video" : "text",
-              createdAt: new Date(createdAt), expiresAt: new Date(createdAt + storyLifetimeMs),
+              createdAt, expiresAt: new Date(createdAt.getTime() + storyLifetimeMs),
               storageKey: file?.storageKey, fileName: file?.fileName, contentType: file?.contentType,
               sizeBytes: file?.sizeBytes, sha256: file?.sha256,
             }, include: storyInclude(userId) });
@@ -108,6 +110,7 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
               .catch(() => undefined);
             if (retained === null) await media.discard(file.storageKey);
           }
+          if (error instanceof ExpiredStory) await recordStoryExpiry(db, error.deadline);
           throw error;
         }
       };
@@ -122,28 +125,28 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
         const createdAt = new Date(Number(match[1]));
         where.OR = [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: match[2] } }];
       }
-      where.expiresAt = { gt: new Date(await databaseTime(db)) };
+      where.expiresAt = { gt: await observeStoryExpirations(db) };
       const rows = await db.story.findMany({ where, include: storyInclude(viewerId),
         orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 51 });
       const page = rows.slice(0, 50);
       const last = page.at(-1);
       // Use the last scanned row for pagination even if a story expires during this read.
-      const now = page.length ? await databaseTime(db) : null;
-      return { stories: now !== null ? page.filter(row => row.expiresAt.getTime() > now).map(view) : [],
+      const now = page.length ? await observeStoryExpirations(db) : null;
+      return { stories: now !== null ? page.filter(row => row.expiresAt > now).map(view) : [],
         nextCursor: rows.length > 50 && last ? `${last.createdAt.getTime()}_${last.id}` : null };
     },
 
     async get(id: string, viewerId: string) {
       requireStoryId(id);
       const row = await db.story.findFirst({ where: { ...visibleStories(viewerId), id }, include: storyInclude(viewerId) });
-      if (!row || await isExpired(db, row)) throw new HttpError(404, "story_not_found");
+      if (!row || await isExpired(row)) throw new HttpError(404, "story_not_found");
       return view(row);
     },
 
     async open(id: string, viewerId: string) {
       requireStoryId(id);
       const row = await db.story.findFirst({ where: { ...visibleStories(viewerId), id } });
-      if (!row || !row.storageKey || !row.fileName || !row.contentType || row.sizeBytes === null || await isExpired(db, row)) {
+      if (!row || !row.storageKey || !row.fileName || !row.contentType || row.sizeBytes === null || await isExpired(row)) {
         throw new HttpError(404, "story_media_not_found");
       }
       return media.describe({ storageKey: row.storageKey, fileName: row.fileName,
@@ -154,18 +157,30 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
       requireStoryId(id);
       try {
         await db.$transaction(async tx => {
+          await tx.$executeRaw`SET LOCAL lock_timeout = '3s'`;
           if (!await lockActiveAccount(tx, viewerId)) throw new HttpError(401, "unauthorized");
           const row = await tx.story.findFirst({ where: { ...visibleStories(viewerId), id },
             select: { userId: true, expiresAt: true } });
-          if (!row || await isExpired(tx, row)) throw new HttpError(404, "story_not_found");
+          if (!row) throw new HttpError(404, "story_not_found");
+          if (row.expiresAt <= await storyTime(tx)) throw new ExpiredStory(row.expiresAt);
           if (viewerId === row.userId) return;
-          await tx.storyView.createMany({ data: { storyId: id, viewerId }, skipDuplicates: true });
+          // Use the SQLSTATE of the bounded write to distinguish contention from a removed story.
+          await tx.$executeRaw`INSERT INTO story_views (story_id, viewer_id) VALUES (${id}::uuid, ${viewerId}::uuid)
+            ON CONFLICT (story_id, viewer_id) DO NOTHING`;
           // The unique index can wait on another transaction. Roll back a view that crossed expiry.
-          if (await isExpired(tx, row)) throw new HttpError(404, "story_not_found");
+          if (row.expiresAt <= await storyTime(tx)) throw new ExpiredStory(row.expiresAt);
         });
       } catch (error) {
-        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
-          throw new HttpError(404, "story_not_found");
+        if (error instanceof ExpiredStory) await recordStoryExpiry(db, error.deadline);
+        if (error instanceof Prisma.PrismaClientKnownRequestError) {
+          const sqlState = error.code === "P2010" ? error.meta?.code : undefined;
+          if (sqlState === "23503") throw new HttpError(404, "story_not_found");
+          const reason = sqlState === "55P03" ? "postgres_lock_timeout" :
+            error.code === "P2028" ? "prisma_transaction_timeout" : error.code === "P2034" ? "prisma_write_conflict" : null;
+          if (reason) {
+            log("story.view_retryable", { reason, prismaCode: error.code });
+            throw new HttpError(503, "temporarily_unavailable");
+          }
         }
         throw error;
       }
@@ -179,7 +194,7 @@ export function createStoryService(db: PrismaClient, media: PrivateMedia) {
         views: { where: { viewer: { deletedAt: null }, viewerId: cursor ? { gt: cursor } : undefined },
           orderBy: { viewerId: "asc" }, take: 101, select: { viewer: { select: authorSelect }, viewedAt: true } },
       } });
-      if (!row || await isExpired(db, row)) throw new HttpError(404, "story_not_found");
+      if (!row || await isExpired(row)) throw new HttpError(404, "story_not_found");
       const page = row.views.slice(0, 100);
       return { viewers: page.map(entry => ({ user: entry.viewer, viewedAt: entry.viewedAt.toISOString() })),
         nextCursor: row.views.length > 100 ? page[99].viewer.id : null };

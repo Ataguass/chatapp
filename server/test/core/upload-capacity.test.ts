@@ -69,6 +69,7 @@ test("reconciliation keeps live files and deletes only old unreferenced files an
   await mkdir(join(path, keys.directory));
   const tx = { $queryRaw: async () => [] };
   const db = {
+    $queryRaw: async () => [{ now: new Date() }],
     $transaction: (work: (client: typeof tx) => unknown) => work(tx),
     pendingMediaDeletion: { findMany: async () => [] },
     attachment: { findMany: async () => [{ storageKey: keys.attachment }] },

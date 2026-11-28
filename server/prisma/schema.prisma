@@ -228,6 +228,13 @@ model GoogleAuthGrant {
   @@map("google_auth_grants")
 }
 
+model StoryExpiryFloor {
+  singleton      Boolean  @id
+  expiredThrough DateTime @map("expired_through") @db.Timestamptz(3)
+
+  @@map("story_expiry_floor")
+}
+
 model Story {
   id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId      String    @map("user_id") @db.Uuid

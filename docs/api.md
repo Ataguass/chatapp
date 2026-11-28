@@ -333,7 +333,9 @@ Message actions require an authorized joined conversation and are persisted thro
 | DELETE | `/stories/:id` | Delete a story as the author |
 | GET / PATCH | `/stories/privacy` | Read or replace the signed-in author's audience policy |
 
-Text publishing accepts `{ "clientId": "CLIENT_UUID", "text": "…" }`. Media publishing reuses the raw upload headers and uses `X-Client-Message-Id` as the story's client ID. Captions and text are capped at 1,000 characters. A story expires 24 hours after publication. Expired stories and their media become inaccessible immediately. The maintenance worker removes the story and its views and queues file deletion.
+Text publishing accepts `{ "clientId": "CLIENT_UUID", "text": "…" }`. Media publishing reuses the raw upload headers and uses `X-Client-Message-Id` as the story's client ID. Captions and text are capped at 1,000 characters. A story expires 24 hours after publication, at its recorded PostgreSQL deadline. The server persists observed deadlines so that a restart or backward database clock adjustment cannot reopen expired metadata or media. The maintenance worker removes the story and its views and queues file deletion.
+
+Recording a view is idempotent for the same story and account. If `POST /stories/:id/views` returns `503 temporarily_unavailable`, honor `Retry-After` and retry the same action. If it returns `404 story_not_found`, refresh the story feed.
 
 Privacy accepts `{ "visibility": "connections", "userIds": [] }`. Connections are active direct chats in which both people have sent a message. Everyone allows authenticated accounts to see the story. Selected permits the listed accounts. Excluded allows connections except the listed accounts. The audience setting applies to all the author's active stories, and either direction of a block overrides access. The same rule protects story records, views and downloads.
 

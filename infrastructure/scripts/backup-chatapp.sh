@@ -11,7 +11,8 @@ mkdir -p -- "$2"
 backup_parent=$(cd -- "$2" && pwd -P)
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd -- "$root"
-compose=(docker compose --project-name "$project" -f docker-compose.yml)
+compose=(docker compose --project-name "$project")
+if [[ -z ${COMPOSE_FILE:-} ]]; then compose+=(-f docker-compose.yml); fi
 
 api_container=$("${compose[@]}" ps --all --quiet api)
 if [[ -n $api_container && $(docker inspect --format '{{.State.Running}} {{.State.Restarting}}' "$api_container") != 'false false' ]]; then
@@ -28,7 +29,7 @@ staging=$(mktemp -d "$backup_parent/.chatapp-backup.XXXXXXXX")
 trap 'rm -f -- "$staging/database.dump" "$staging/media.tar.gz" "$staging/SHA256SUMS"; rmdir -- "$staging"' EXIT
 
 "${compose[@]}" exec -T postgres pg_dump -U messaging -d messaging --format=custom --no-owner --no-acl > "$staging/database.dump"
-"${compose[@]}" run --rm --no-deps -T --entrypoint sh api -ec '
+"${compose[@]}" run --rm --no-deps --pull never -T --entrypoint sh api -ec '
   cd /var/lib/messaging/media
   test ! -e .restore-in-progress
   tar --exclude="./.*.part" -czf - .

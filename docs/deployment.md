@@ -158,16 +158,18 @@ bash infrastructure/scripts/backup-chatapp.sh chatapp-beta "$HOME/chatapp-backup
 "${compose[@]}" start api web
 ```
 
-The backup contains a PostgreSQL archive, a media archive, and checksums. It will contain sensitive messages and password hashes once people use the app. Keep backup directories private and retain a securely stored copy off the VPS. Retain volume credentials separately. The restore script accepts only a fresh `chatapp-restore-*` project and verifies checksums and empty destinations before restoring:
+The backup contains a PostgreSQL archive, a media archive, and checksums. It will contain sensitive messages and password hashes once people use the app. Keep backup directories private and retain a securely stored copy off the VPS. Retain volume credentials separately. For encrypted backups, set `CHATAPP_BACKUP_OFFHOST_DIR` to the mounted destination and `CHATAPP_BACKUP_AGE_RECIPIENT` to the recipient's public key. To restore a `.tar.age` archive, provide `CHATAPP_RESTORE_AGE_IDENTITY` in the isolated restore environment. The restore script accepts only a fresh `chatapp-restore-*` project and verifies checksums and empty destinations before restoring.
+
+Set `COMPOSE_FILE` to the base and image override files whenever the original or restore project uses an override. For the restore project, select the verified RC3 API and maintenance images in that override, load them locally and generate dedicated Compose secrets. The backup and restore scripts use the local API image selected by Compose.
 
 ```bash
 restore_project=chatapp-restore-drill
-docker image tag chatapp-beta-api "$restore_project-api"
-docker compose -p "$restore_project" -f docker-compose.yml up -d --wait postgres
+export COMPOSE_FILE=docker-compose.yml:compose.release.yml
+docker compose -p "$restore_project" up -d --no-build --wait postgres
 bash infrastructure/scripts/restore-chatapp.sh "$restore_project" /absolute/path/to/backup-directory
 ```
 
-Use a new restore project on each drill. Check the restored schema, sample messages and attachment bytes before treating the archive as recoverable. The restoration procedure does not overwrite the active database or media volume.
+The compiled media verifier runs inside the slim API image with the restricted runtime database role. It checks all attachment and story media references for valid paths, sizes and SHA-256 hashes. The restore marker remains until this check succeeds and prevents API startup after a failed restore. Use a new restore project on each drill. Check the schema, an existing bearer session, message positions, downloaded bytes and call history before relying on the archive. If restoring a pre-RC3 archive with the RC3 image, apply pending migrations, reconcile grants, and check drift before starting the restored API.
 
 ## Phase 1 Compose installation and upgrade
 

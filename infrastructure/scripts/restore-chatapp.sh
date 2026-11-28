@@ -21,7 +21,8 @@ else
 fi
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd -- "$root"
-compose=(docker compose --project-name "$project" -f docker-compose.yml)
+compose=(docker compose --project-name "$project")
+if [[ -z ${COMPOSE_FILE:-} ]]; then compose+=(-f docker-compose.yml); fi
 
 for file in database.dump media.tar.gz SHA256SUMS; do
   [[ -f $backup/$file && ! -L $backup/$file ]] || { echo "Missing regular backup file: $file" >&2; exit 1; }
@@ -45,15 +46,15 @@ table_count=$("${compose[@]}" exec -T postgres psql -X -U messaging -d messaging
   -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S')")
 [[ $table_count == 0 ]] || { echo 'The restore database must be empty.' >&2; exit 1; }
 
-"${compose[@]}" run --rm --no-deps -T --entrypoint sh api -ec \
+"${compose[@]}" run --rm --no-deps --pull never -T --entrypoint sh api -ec \
   'cd /var/lib/messaging/media; test -z "$(ls -A)"; touch .restore-in-progress' </dev/null \
   || { echo 'The restore media volume must be empty.' >&2; exit 1; }
 "${compose[@]}" exec -T postgres pg_restore -U messaging -d messaging \
   --exit-on-error --single-transaction --no-owner --no-acl < "$backup/database.dump"
-"${compose[@]}" run --rm --no-deps -T --entrypoint tar api \
+"${compose[@]}" run --rm --no-deps --pull never -T --entrypoint tar api \
   --no-same-owner --no-same-permissions -C /var/lib/messaging/media -xzf - < "$backup/media.tar.gz"
 bash infrastructure/scripts/configure-chatapp-database.sh "$project"
-"${compose[@]}" run --rm --no-deps -T api node scripts/verify-restored-media.ts </dev/null
-"${compose[@]}" run --rm --no-deps -T --entrypoint sh api -ec \
+"${compose[@]}" run --rm --no-deps --pull never -T api node dist/tools/verify-restored-media.js </dev/null
+"${compose[@]}" run --rm --no-deps --pull never -T --entrypoint sh api -ec \
   'rm -- /var/lib/messaging/media/.restore-in-progress' </dev/null
 printf 'Restored database and media into %s\n' "$project"
