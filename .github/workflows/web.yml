@@ -1,0 +1,56 @@
+name: Web reliability
+
+on:
+  push:
+    paths: ['apps/web/**', 'server/**', 'packages/shared-types/**', 'pnpm-lock.yaml', '.github/workflows/web.yml']
+  pull_request:
+    paths: ['apps/web/**', 'server/**', 'packages/shared-types/**', 'pnpm-lock.yaml', '.github/workflows/web.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DATABASE_URL: postgresql://web_ci:web_fixture@127.0.0.1:5432/web_ci
+      REDIS_URL: redis://default:web_fixture@127.0.0.1:16379/0
+      API_HOST: 127.0.0.1
+      API_PORT: '14480'
+      MEDIA_STORAGE_PATH: /tmp/chatapp-web-ci-media
+      FCM_DELIVERY_ENABLED: 'false'
+      GOOGLE_AUTH_MODE: disabled
+      GROUP_CALLS_ENABLED: 'false'
+      SOCKET_ALLOWED_ORIGINS: http://127.0.0.1:14302
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Check types and build the web app
+        run: |
+          pnpm --filter @messaging/web typecheck
+          pnpm --filter @messaging/web build
+      - name: Start disposable RC3 test services
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16 redis-server
+          pg_isready -h 127.0.0.1 -p 5432 || sudo pg_ctlcluster 16 main start
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE ROLE web_ci LOGIN PASSWORD 'web_fixture'"
+          sudo -u postgres createdb --owner=web_ci web_ci
+          redis-server --bind 127.0.0.1 --port 16379 --requirepass web_fixture --daemonize yes --save '' --appendonly no
+          pnpm generate
+          pnpm db:deploy
+          pnpm build
+      - name: Run frontend unit, integration and browser tests
+        run: |
+          node server/dist/index.js > "$RUNNER_TEMP/chatapp-web-api.log" &
+          api_pid=$!
+          trap 'kill -TERM "$api_pid" 2>/dev/null || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:14480/health/ready
+          pnpm --filter @messaging/web test

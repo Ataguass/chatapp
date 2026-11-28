@@ -1,13 +1,7 @@
 import { cookies } from "next/headers";
-import { backendUrl, clearSession, getAccessToken, readSessionInput, saveSession, type SessionPayload } from "@/lib/server-auth";
+import { backendUrl, clearSession, getAccessToken, readSessionInput, saveSession, validateSession, type SessionPayload } from "@/lib/server-auth";
 import { rejectForeignRequest } from "@/lib/request-origin";
-
-async function currentUser(accessToken: string) {
-  return fetch(backendUrl("/v1/auth/me"), {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    cache: "no-store",
-  });
-}
+import { fetchUpstream, withUpstreamErrors } from "@/lib/server-upstream";
 
 async function forwardAccountRequest(path: string, body: Record<string, string>, token?: string, method = "POST") {
   const headers = new Headers({ "Content-Type": "application/json" });
@@ -25,22 +19,16 @@ async function forwardAccountRequest(path: string, body: Record<string, string>,
   });
 }
 
-export async function GET(request: Request) {
+export const GET = withUpstreamErrors(async (request: Request) => {
   const rejected = rejectForeignRequest(request);
   if (rejected) return rejected;
-  const jar = await cookies();
-  let token = await getAccessToken(jar);
-  if (!token) return Response.json({ error: "unauthorized" }, { status: 401 });
-  let response = await currentUser(token);
-  if (response.status === 401) {
-    token = await getAccessToken(jar, true);
-    if (token) response = await currentUser(token);
-  }
-  if (!response.ok) return Response.json({ error: "unauthorized" }, { status: 401 });
-  return Response.json(await response.json(), { headers: { "Cache-Control": "no-store" } });
-}
+  const session = await validateSession(await cookies());
+  const headers = { "Cache-Control": "no-store" };
+  return session ? Response.json(session.user, { headers })
+    : Response.json({ error: "unauthorized" }, { status: 401, headers });
+});
 
-export async function POST(request: Request) {
+export const POST = withUpstreamErrors(async (request: Request) => {
   const rejected = rejectForeignRequest(request);
   if (rejected) return rejected;
   if (request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
@@ -94,12 +82,12 @@ export async function POST(request: Request) {
       ? body.displayName.trim() : body.username;
   }
   const endpoint = body.action === "register" ? "register" : "login";
-  const response = await fetch(backendUrl(`/v1/auth/${endpoint}`), {
+  const response = await fetchUpstream(backendUrl(`/v1/auth/${endpoint}`), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     cache: "no-store",
-  });
+  }, 20_000);
   const data = await response.json().catch(() => ({ error: "service_unavailable" })) as Record<string, unknown>;
   if (!response.ok) {
     const headers = new Headers({ "Cache-Control": "no-store" });
@@ -113,9 +101,9 @@ export async function POST(request: Request) {
   }
   saveSession(await cookies(), data as unknown as SessionPayload);
   return Response.json(data.user, { status: response.status, headers: { "Cache-Control": "no-store" } });
-}
+});
 
-export async function DELETE(request: Request) {
+export const DELETE = withUpstreamErrors(async (request: Request) => {
   const rejected = rejectForeignRequest(request);
   if (rejected) return rejected;
   const jar = await cookies();
@@ -147,4 +135,4 @@ export async function DELETE(request: Request) {
   }
   clearSession(jar);
   return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
-}
+});

@@ -1,22 +1,16 @@
 import { cookies } from "next/headers";
-import { backendUrl, getAccessToken } from "@/lib/server-auth";
+import { validateSession } from "@/lib/server-auth";
 import { rejectForeignRequest } from "@/lib/request-origin";
+import { withUpstreamErrors } from "@/lib/server-upstream";
 
 async function socketToken(request: Request, forceRefresh: boolean) {
   const rejected = rejectForeignRequest(request);
   if (rejected) return rejected;
-  const jar = await cookies();
-  const accessToken = await getAccessToken(jar, forceRefresh);
-  if (!accessToken) return Response.json({ error: "unauthorized" }, { status: 401 });
-  const response = await fetch(backendUrl("/v1/auth/me"), {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    cache: "no-store",
-  });
-  if (!response.ok) return Response.json({ error: "unauthorized" }, { status: 401 });
-  return Response.json({ accessToken, accessExpiresAt: Number(jar.get("chat_access_expiry")?.value ?? 0) }, {
-    headers: { "Cache-Control": "no-store" },
-  });
+  const session = await validateSession(await cookies(), forceRefresh);
+  const headers = { "Cache-Control": "no-store" };
+  return session ? Response.json({ accessToken: session.token, accessExpiresAt: session.accessExpiresAt }, { headers })
+    : Response.json({ error: "unauthorized" }, { status: 401, headers });
 }
 
-export const GET = (request: Request) => socketToken(request, false);
-export const POST = (request: Request) => socketToken(request, true);
+export const GET = withUpstreamErrors((request: Request) => socketToken(request, false));
+export const POST = withUpstreamErrors((request: Request) => socketToken(request, true));

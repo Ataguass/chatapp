@@ -1,4 +1,7 @@
-import { cookies } from "next/headers";
+import type { cookies } from "next/headers";
+import { ApiError, readJson } from "./http-error.ts";
+import { fetchUpstream } from "./server-upstream.ts";
+import { createSingleFlight } from "./single-flight.ts";
 
 export const accessCookie = "chat_access";
 const refreshCookie = "chat_refresh";
@@ -11,7 +14,7 @@ export type SessionPayload = {
   refreshToken: string;
   refreshExpiresAt: string;
 };
-const rotations = new Map<string, Promise<SessionPayload | null>>();
+const rotateOnce = createSingleFlight<string, SessionPayload | null>();
 
 export async function readSessionInput(request: Request) {
   const reader = request.body?.getReader();
@@ -58,36 +61,53 @@ export function clearSession(jar: CookieJar) {
 }
 
 async function requestRotation(refreshToken: string) {
-  const response = await fetch(`${apiUrl()}/v1/auth/refresh`, {
+  const response = await fetchUpstream(backendUrl("/v1/auth/refresh"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ refreshToken }),
-    cache: "no-store",
-    signal: AbortSignal.timeout(5000),
-  });
-  return response.ok ? await response.json() as SessionPayload : null;
+  }, 5000);
+  if (response.status === 401) return null;
+  const session = await readJson<SessionPayload>(response);
+  if (!session || typeof session.accessToken !== "string" || typeof session.refreshToken !== "string" ||
+      !Number.isFinite(Date.parse(session.accessExpiresAt)) || !Number.isFinite(Date.parse(session.refreshExpiresAt))) {
+    throw new ApiError(502, "invalid_session_response");
+  }
+  return session;
 }
 
 async function rotate(jar: CookieJar) {
   const refreshToken = jar.get(refreshCookie)?.value;
   if (!refreshToken || !/^[a-zA-Z0-9_-]{43}$/.test(refreshToken)) return null;
-  let pending = rotations.get(refreshToken);
-  if (!pending) {
-    pending = requestRotation(refreshToken).finally(() => rotations.delete(refreshToken));
-    rotations.set(refreshToken, pending);
-  }
-  const session = await pending;
+  const session = await rotateOnce(refreshToken, () => requestRotation(refreshToken));
   if (!session) return null;
   saveSession(jar, session);
   return session.accessToken;
 }
 
-export async function getAccessToken(jar: CookieJar, forceRefresh = false) {
+export async function getAccessToken(jar: CookieJar, forceRefresh = false, refreshAheadMs = 30_000) {
   if (forceRefresh) return rotate(jar);
   const token = jar.get(accessCookie)?.value;
   const expiresAt = Number(jar.get(expiryCookie)?.value ?? 0);
-  if (token && expiresAt > Date.now() + 30_000) return token;
+  if (token && expiresAt > Date.now() + refreshAheadMs) return token;
   return rotate(jar);
+}
+
+export async function validateSession(jar: CookieJar, forceRefresh = false) {
+  const priorToken = jar.get(accessCookie)?.value;
+  let token = await getAccessToken(jar, false, forceRefresh ? 75_000 : 30_000);
+  if (!token) return null;
+  const check = (accessToken: string) => fetchUpstream(backendUrl("/v1/auth/me"), {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }, 5000);
+  let response = await check(token);
+  if (response.status === 401 && token === priorToken) {
+    token = await getAccessToken(jar, true);
+    if (!token) return null;
+    response = await check(token);
+  }
+  if (response.status === 401) return null;
+  const user = await readJson<import("@messaging/contracts").PublicUser>(response);
+  return { token, user, accessExpiresAt: Number(jar.get(expiryCookie)?.value ?? 0) };
 }
 
 export function backendUrl(path: string) {

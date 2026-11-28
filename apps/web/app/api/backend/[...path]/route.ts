@@ -1,14 +1,14 @@
 import { cookies } from "next/headers";
-import { getAccessToken } from "@/lib/server-auth";
+import { backendUrl, getAccessToken } from "@/lib/server-auth";
 import { rejectForeignRequest } from "@/lib/request-origin";
+import { fetchUpstream, withUpstreamErrors } from "@/lib/server-upstream";
 
-const apiUrl = () => (process.env.MESSAGING_API_URL ?? "http://127.0.0.1:4080").replace(/\/$/, "");
 const forwardedHeaders = [
   "content-type", "x-file-name", "x-client-message-id", "x-reply-to-message-id", "x-message-text", "content-encoding", "range",
 ];
 const proxiedResources = new Set(["conversations", "users", "push", "stories", "media", "calls", "reports", "admin"]);
 
-async function proxy(request: Request, context: { params: Promise<{ path: string[] }> }) {
+const proxy = withUpstreamErrors(async (request: Request, context: { params: Promise<{ path: string[] }> }) => {
   const rejected = rejectForeignRequest(request);
   if (rejected) return rejected;
   const { path } = await context.params;
@@ -16,7 +16,7 @@ async function proxy(request: Request, context: { params: Promise<{ path: string
     return Response.json({ error: "not_found" }, { status: 404 });
   }
   const jar = await cookies();
-  const accessToken = await getAccessToken(jar);
+  const accessToken = await getAccessToken(jar, false, 0);
   if (!accessToken) return Response.json({ error: "unauthorized" }, { status: 401 });
 
   const headers = new Headers({ Authorization: `Bearer ${accessToken}` });
@@ -32,11 +32,20 @@ async function proxy(request: Request, context: { params: Promise<{ path: string
     const contentLength = request.headers.get("content-length");
     if (contentLength) headers.set("Content-Length", contentLength);
   }
-  const target = `${apiUrl()}/v1/${path.map(encodeURIComponent).join("/")}${new URL(request.url).search}`;
-  const upstream = await fetch(target, init);
+  const target = backendUrl(`/v1/${path.map(encodeURIComponent).join("/")}${new URL(request.url).search}`);
+  const binaryUpload = init.body && /^(image|video|audio)\/|^application\/pdf/i.test(headers.get("Content-Type") ?? "");
+  let upstream = await fetchUpstream(target, init, binaryUpload ? 120_000 : 15_000);
+  if (upstream.status === 401 && (method === "GET" || method === "HEAD")) {
+    const token = await getAccessToken(jar, true);
+    if (token) {
+      await upstream.body?.cancel();
+      headers.set("Authorization", `Bearer ${token}`);
+      upstream = await fetchUpstream(target, init, 15_000);
+    }
+  }
   const responseHeaders = new Headers();
   for (const name of ["content-type", "content-length", "content-disposition", "cache-control", "x-content-type-options",
-    "accept-ranges", "content-range"]) {
+    "accept-ranges", "content-range", "retry-after", "x-request-id"]) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
@@ -44,7 +53,7 @@ async function proxy(request: Request, context: { params: Promise<{ path: string
   // An early size rejection may leave unread body bytes on the incoming HTTP connection.
   if (upstream.status === 413) responseHeaders.set("Connection", "close");
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
-}
+});
 
 export const GET = proxy;
 export const HEAD = proxy;

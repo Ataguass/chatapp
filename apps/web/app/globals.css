@@ -360,3 +360,8 @@ button:disabled { cursor: not-allowed !important; opacity: .6; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+.chat-connection, .history-feedback, .outbox-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.chat-connection { min-height: 30px; padding: 4px 12px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.history-feedback { justify-content: center; color: var(--ink); font-size: 13px; padding: 8px; }
+.outbox-actions { justify-content: flex-end; }

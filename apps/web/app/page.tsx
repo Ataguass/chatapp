@@ -2,21 +2,26 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { io, type Socket } from "socket.io-client";
-import type { ConversationPage, ConversationSummary, GoogleSignupGrantResponse, MessageDeletedEvent, MessagePage, MessageSyncPage, PublicMessage, PublicUser } from "@messaging/contracts";
+import type { ConversationPage, ConversationSummary, MessageDeletedEvent, MessagePage, PublicMessage, PublicUser } from "@messaging/contracts";
 import { ChatDialog } from "./chat-dialog";
 import { ChatSettings, type ProfileFields } from "./chat-settings";
 import { CallHistory } from "./call-history";
 import { ConversationDetails, InvitationDialog } from "./conversation-details";
 import { StoriesDialog } from "./stories";
-import { RecoveryDialog } from "./account-security";
 import { CallPanel, useDirectCall } from "./direct-call";
 import { mergeMessages } from "../lib/message-history";
 import { api } from "../lib/client-api";
-import type { FirebaseWebConfig } from "../lib/firebase-google";
 import { Avatar, Icon } from "./ui";
+import { AuthScreen } from "./auth-screen";
+import { authError } from "../lib/user-errors";
+import { ApiError } from "../lib/http-error";
+import { useSession } from "../lib/use-session";
+import { acquireSocketToken, withSessionLock } from "../lib/browser-session";
+import { connectionLabel, manageRealtime, type ConnectionState } from "../lib/realtime-connection";
+import { createMessageAttempt, sendAttempt, type MessageAttempt, type OutboxEntry } from "../lib/message-outbox";
+import { syncTimeline } from "../lib/timeline-sync";
 
 const noMessages: PublicMessage[] = [];
-type AuthMode = "login" | "register";
 type ModalMode = "chat" | "group" | null;
 type Workspace = "chats" | "calls" | "settings";
 const navigation = [
@@ -41,194 +46,47 @@ function timeLabel(value: string) {
   return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(value));
 }
 
-function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user: PublicUser) => void; notice: string }) {
-  const [mode, setMode] = useState<AuthMode>("login");
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [displayName, setDisplayName] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState<"password" | "google" | "signup" | null>(null);
-  const [recovering, setRecovering] = useState(false);
-  const [recovered, setRecovered] = useState(false);
-  const [googlePopup, setGooglePopup] = useState<(() => Promise<string>) | null>(null);
-  const [googleSignup, setGoogleSignup] = useState<GoogleSignupGrantResponse | null>(null);
-  const signupUsername = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void (async () => {
-      const response = await fetch("/api/session/google", { cache: "no-store", signal: controller.signal });
-      const config = response.ok ? await response.json() as FirebaseWebConfig | null : null;
-      if (!config) return;
-      const { createGooglePopup } = await import("../lib/firebase-google");
-      if (controller.signal.aborted) return;
-      const popup = createGooglePopup(config);
-      setGooglePopup(() => popup);
-    })().catch(() => undefined);
-    return () => controller.abort();
-  }, []);
-
-  useEffect(() => {
-    if (googleSignup) signupUsername.current?.focus();
-  }, [googleSignup]);
-
-  async function continueWithGoogle() {
-    if (busy || !googlePopup) return;
-    setError("");
-    setBusy("google");
-    try {
-      const idToken = await googlePopup();
-      const response = await fetch("/api/session/google", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "continue", idToken }),
-      });
-      if (response.status === 202) {
-        setGoogleSignup(await response.json() as GoogleSignupGrantResponse);
-        setUsername("");
-        setDisplayName("");
-        setPassword("");
-        setRecovered(false);
-      } else {
-        const payload = await response.json() as PublicUser & { error?: string };
-        if (!response.ok) throw new Error(payload.error ?? "service_unavailable");
-        onAuthenticated(payload);
-      }
-    } catch (caught) {
-      const code = caught instanceof Error && "code" in caught && typeof caught.code === "string"
-        ? caught.code : caught instanceof Error ? caught.message : "";
-      if (code !== "auth/popup-closed-by-user" && code !== "auth/cancelled-popup-request") {
-        setError(googleAuthError(code));
-      }
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(googleSignup ? "signup" : "password");
-    setError("");
-    try {
-      const response = await fetch(googleSignup ? "/api/session/google" : "/api/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(googleSignup
-          ? { action: "signup", signupGrant: googleSignup.signupGrant, username, displayName }
-          : { action: mode, username, password, displayName }),
-      });
-      const payload = await response.json() as PublicUser & { error?: string };
-      if (!response.ok) {
-        if (payload.error === "invalid_google_grant") setGoogleSignup(null);
-        throw new Error(payload.error ?? "service_unavailable");
-      }
-      onAuthenticated(payload);
-    } catch (caught) {
-      const code = caught instanceof Error ? caught.message : "";
-      setError(googleSignup ? googleAuthError(code) : authError(code));
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  return <main className="auth-screen">
-    <section className="auth-story">
-      <div className="brand brand-light"><span className="brand-mark"><Icon name="message" size={19} /></span><span>chatapp</span></div>
-      <div className="story-copy"><h1>Private messaging</h1><p>Chats, stories, and calls with the people you choose.</p></div>
-      <div className="story-orbit orbit-one" /><div className="story-orbit orbit-two" />
-    </section>
-    <section className="auth-panel">
-      <div className="auth-form-wrap">
-        <div className="auth-heading"><span className="mobile-auth-brand">Chatapp</span>
-          <h2>{googleSignup ? "Choose your username" : mode === "login" ? "Sign in to Chatapp" : "Create your account"}</h2>
-          {googleSignup ? <p>Use 3–32 letters, numbers, or underscores.</p>
-            : mode === "register" && <p>Choose a username your friends can find.</p>}
-        </div>
-        {(recovered || notice) && <p className="dialog-feedback" role="status">{recovered ? "Password reset. Sign in with your new password, then generate new recovery codes in Settings." : notice}</p>}
-        <form className="auth-form" onSubmit={submit} aria-busy={busy === "password" || busy === "signup"}>
-          {mode === "register" && !googleSignup && <label>Display name<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} placeholder="What should we call you?" maxLength={100} /></label>}
-          <label>Username<input ref={signupUsername} autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={event => setUsername(event.target.value)} placeholder="your_username" minLength={3} maxLength={32} pattern={googleSignup ? "[a-zA-Z0-9_]{3,32}" : undefined} required /></label>
-          {googleSignup
-            ? <label>Display name (optional)<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={100} /></label>
-            : <label>Password<input type="password" autoComplete={mode === "login" ? "current-password" : "new-password"} value={password} onChange={event => setPassword(event.target.value)} placeholder={mode === "register" ? "At least 12 characters" : undefined} minLength={12} maxLength={128} required /></label>}
-          {error && <p className="form-error" role="alert">{error}</p>}
-          <button className="primary-button auth-submit" disabled={!!busy}>
-            {busy && busy !== "google" && <span className="spinner" aria-hidden="true" />}
-            {mode === "login" && !googleSignup ? "Sign in" : "Create account"}
-          </button>
-        </form>
-        {googleSignup ? <p className="auth-switch"><button type="button" disabled={!!busy} onClick={() => {
-          setGoogleSignup(null); setMode("login"); setError("");
-        }}>Back to sign in</button></p> : <>
-          {googlePopup && <button type="button" className="auth-google" disabled={!!busy}
-            aria-busy={busy === "google"} onClick={continueWithGoogle}>
-            <img src="/google-g.png" width={20} height={20} alt="" />
-            {busy === "google" ? "Connecting to Google…" : "Continue with Google"}
-          </button>}
-          {mode === "login" && <p className="auth-switch"><button type="button" disabled={!!busy} onClick={() => setRecovering(true)}>Forgot password?</button></p>}
-          <p className="auth-switch">{mode === "login" ? "New around here?" : "Already have an account?"} <button type="button" disabled={!!busy} onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>{mode === "login" ? "Create an account" : "Sign in"}</button></p>
-        </>}
-      </div>
-    </section>
-    {recovering && <RecoveryDialog initialUsername={username} onClose={() => setRecovering(false)} onRecovered={name => {
-      setUsername(name); setPassword(""); setError(""); setRecovering(false); setRecovered(true);
-    }} />}
-  </main>;
-}
-
-function googleAuthError(code: string) {
-  const messages: Record<string, string> = {
-    invalid_google_proof: "Continue with Google again to get a fresh sign-in.",
-    invalid_google_grant: "Your signup expired. Continue with Google again.",
-    google_enrollment_unavailable: "Google signup is paused. Existing Chatapp accounts can still sign in.",
-    account_changed_retry: "Your account changed. Continue with Google again.",
-    not_found: "Google sign-in is unavailable right now.",
-    "auth/popup-blocked": "Allow pop-ups for this site, then continue with Google again.",
-    "auth/network-request-failed": "Google couldn’t connect. Check your connection and try again.",
-    "auth/unauthorized-domain": "Google sign-in is unavailable on this web address.",
-  };
-  return messages[code] ?? authError(code);
-}
-
-function authError(code: string) {
-  const messages: Record<string, string> = {
-    invalid_credentials: "That username and password don't match.",
-    username_taken: "That username is already taken.",
-    auth_rate_limited: "Too many attempts. Wait a few minutes and try again.",
-    auth_temporarily_unavailable: "Sign-in is temporarily unavailable. Try again shortly.",
-    invalid_username: "Use 3–32 letters, numbers, or underscores.",
-    invalid_password: "Choose a password with at least 12 characters.",
-    invalid_display_name: "Enter a display name of up to 100 characters.",
-    conversation_closed: "This chat is read-only because the other account was deleted.",
-    conversation_access_denied: "You no longer have access to this conversation.",
-    messaging_blocked: "Messaging is unavailable in this chat.",
-    reply_target_not_found: "That message is no longer available. Cancel the reply and try again.",
-    attachment_too_large: "This file exceeds the upload limit for its type.",
-    unsupported_media_type: "Choose an image, MP4 video, MP3/WAV audio file, or PDF.",
-    media_signature_mismatch: "The file contents don't match the selected file type.",
-    service_unavailable: "The chat service is unavailable right now.",
-  };
-  return messages[code] ?? "We couldn't complete that request. Check your details and try again.";
-}
-
 export default function Home() {
-  const [user, setUser] = useState<PublicUser | null>(null);
-  const [authChecked, setAuthChecked] = useState(false);
+  const session = useSession();
+  if (session.status === "checking") return <main className="boot-screen" role="status">
+    <span className="brand-mark"><Icon name="message" /></span><span>Checking your session…</span>
+  </main>;
+  if (!session.user) {
+    if (session.status === "unavailable") return <main className="boot-screen">
+      <p role="alert">The chat service is temporarily unavailable.</p>
+      <button className="primary-button" onClick={() => session.check()}>Try again</button>
+    </main>;
+    return <AuthScreen notice={session.notice} onAuthenticated={session.authenticate} />;
+  }
+  return <ChatWorkspace key={session.user.id} user={session.user} onProfile={session.setUser}
+    onSignedOut={session.signOut} sessionUnavailable={session.status === "unavailable"} checkSession={session.check} />;
+}
+
+function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, checkSession }: {
+  user: PublicUser; onProfile: (user: PublicUser) => void; onSignedOut: (message?: string) => void;
+  sessionUnavailable: boolean; checkSession: () => void;
+}) {
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [timelines, setTimelines] = useState<Record<string, PublicMessage[]>>({});
   const [unread, setUnread] = useState<Record<string, number>>({});
-  const [draft, setDraft] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [outbox, setOutbox] = useState<Record<string, OutboxEntry>>({});
+  const sending = useRef(new Set<string>());
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [modal, setModal] = useState<ModalMode>(null);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [working, setWorking] = useState(false);
   const [notice, setNotice] = useState("");
-  const [accountNotice, setAccountNotice] = useState("");
-  const [socketOnline, setSocketOnline] = useState(false);
+  const [connectionState, setConnectionState] = useState<ConnectionState>("connecting");
+  const socketOnline = connectionState === "connected";
+  const retryConnection = useRef<() => void>(() => undefined);
+  const retryInbox = useRef<() => void>(() => undefined);
+  const [inboxState, setInboxState] = useState<"loading" | "ready" | "failed">("loading");
   const [liveSocket, setLiveSocket] = useState<Socket | null>(null);
   const [connectionVersion, setConnectionVersion] = useState(0);
-  const [historyLoading, setHistoryLoading] = useState(false);
+  const [history, setHistory] = useState<Record<string, "loading" | "ready" | "failed" | "unavailable" | "denied">>({});
+  const [historyRetry, setHistoryRetry] = useState(0);
   const [workspace, setWorkspace] = useState<Workspace>("chats");
   const [compact, setCompact] = useState(false);
   const [selecting, setSelecting] = useState(false);
@@ -250,9 +108,13 @@ export default function Home() {
   const socketRef = useRef<Socket | null>(null);
   const syncCursors = useRef(new Map<string, string>());
   const hiddenMessages = useRef(new Map<string, Set<string>>());
+  const deletedMessages = useRef(new Map<string, Map<string, string>>());
+  const revisions = useRef(new Map<string, number>());
+  const scope = useRef(true);
   const forwardAttempts = useRef(new Map<string, string>());
   const mainContentRef = useRef<HTMLElement>(null);
   const conversationsLoading = useRef<Map<string, ConversationSummary> | null>(null);
+  const knownConversations = useRef(new Set<string>());
   const selectedRef = useRef(selectedId);
   const fileRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -261,7 +123,30 @@ export default function Home() {
   const followTail = useRef(true);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const visibleChatRef = useRef<string | null>(null);
-  const userId = user?.id;
+  const userId = user.id;
+  const draft = selectedId ? drafts[selectedId] ?? "" : "";
+  const historyState = selectedId ? history[selectedId] ?? "loading" : "loading";
+  const historyLoading = historyState === "loading";
+  useEffect(() => { scope.current = true; return () => { scope.current = false; }; }, []);
+
+  const currentRevision = useCallback((id: string) => revisions.current.get(id) ?? 0, []);
+  const invalidate = useCallback((id: string) => {
+    revisions.current.set(id, (revisions.current.get(id) ?? 0) + 1);
+    syncCursors.current.delete(id);
+    hiddenMessages.current.delete(id);
+    deletedMessages.current.delete(id);
+    setTimelines(current => ({ ...current, [id]: [] }));
+    setOlderCursors(current => ({ ...current, [id]: null }));
+    setHistory(current => ({ ...current, [id]: "loading" }));
+    setUnread(current => ({ ...current, [id]: 0 }));
+    setDrafts(current => ({ ...current, [id]: "" }));
+    setOutbox(current => Object.fromEntries(Object.entries(current).filter(([, attempt]) => attempt.conversationId !== id)));
+    if (selectedRef.current === id) {
+      setConnectionVersion(version => version + 1);
+      setDetailsOpen(false); setMessageAction(null); setReplyTarget(null); setEditTarget(null);
+      setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setForwardTargets([]);
+    }
+  }, []);
   const call = useDirectCall(liveSocket, userId, setNotice);
   const messages = selectedId ? timelines[selectedId] ?? noMessages : noMessages;
 
@@ -293,6 +178,7 @@ export default function Home() {
   ), [conversations, sidebarQuery, user?.id]);
 
   const addConversation = useCallback((conversation: ConversationSummary) => {
+    knownConversations.current.add(conversation.id);
     conversationsLoading.current?.set(conversation.id, conversation);
     setConversations(current => current.some(row => row.id === conversation.id)
       ? current.map(row => row.id === conversation.id ? conversation : row) : [conversation, ...current]);
@@ -300,9 +186,19 @@ export default function Home() {
 
   const addMessages = useCallback((conversationId: string, incoming: PublicMessage[]) => {
     if (!incoming.length) return;
+    setOutbox(current => {
+      let next = current;
+      for (const message of incoming) {
+        if (message.senderId !== userId || current[message.clientMessageId]?.conversationId !== conversationId) continue;
+        if (next === current) next = { ...current };
+        delete next[message.clientMessageId];
+      }
+      return next;
+    });
     setTimelines(current => {
       const hidden = hiddenMessages.current.get(conversationId);
-      const updated = mergeMessages(current[conversationId] ?? [], incoming.filter(message => !hidden?.has(message.id)));
+      const updated = mergeMessages(current[conversationId] ?? [], incoming.filter(message => !hidden?.has(message.id)),
+        deletedMessages.current.get(conversationId));
       const byId = new Map(updated.map(message => [message.id, message]));
       return { ...current, [conversationId]: updated.map(message => {
         if (!message.replyToMessageId) return message;
@@ -312,7 +208,7 @@ export default function Home() {
           deletedAt: target.deletedAt } } : message;
       }) };
     });
-  }, []);
+  }, [userId]);
 
   const removeHidden = useCallback((conversationId: string, ids: string[]) => {
     if (!ids.length) return;
@@ -325,13 +221,10 @@ export default function Home() {
   }, []);
 
   const clearAccount = useCallback((feedback = "") => {
-    syncCursors.current.clear(); hiddenMessages.current.clear(); forwardAttempts.current.clear();
-    setUser(null); setConversations([]); setSelectedId(null); setTimelines({}); setUnread({});
-    setDraft(""); setNotice(""); setSidebarQuery(""); setModal(null); setMobileChatOpen(false); setWorkspace("chats"); setOlderCursors({});
-    setStoriesOpen(false); setInvitation(null);
+    scope.current = false;
     window.history.replaceState(null, "", window.location.pathname + window.location.search + "#chats");
-    setAccountNotice(feedback);
-  }, []);
+    onSignedOut(feedback);
+  }, [onSignedOut]);
 
   useEffect(() => {
     try { setCompact(localStorage.getItem("chatapp.compactMessages") === "1"); } catch { /* Storage may be disabled. */ }
@@ -344,23 +237,29 @@ export default function Home() {
 
   useEffect(() => {
     let active = true;
-    fetch("/api/session", { cache: "no-store" }).then(async response => {
-      if (!response.ok) return null;
-      return response.json() as Promise<PublicUser>;
-    }).then(value => { if (active && value) setUser(value); })
-      .catch(() => undefined)
-      .finally(() => { if (active) setAuthChecked(true); });
-    return () => { active = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!userId) return;
-    let active = true;
-    let socket: Socket | null = null;
-    let socketRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const separateSocketUrl = process.env.NEXT_PUBLIC_SOCKET_URL;
+    const socket = io(separateSocketUrl || window.location.origin, {
+      addTrailingSlash: process.env.NODE_ENV !== "development" || Boolean(separateSocketUrl),
+      autoConnect: false,
+      reconnection: false,
+      timeout: 5000,
+    });
+    socketRef.current = socket;
+    setLiveSocket(socket);
+    const subscriptions = new Set<string>();
+    function subscribe(ids: Iterable<string>) {
+      for (const conversationId of ids) {
+        if (!socket.connected || subscriptions.has(conversationId)) continue;
+        subscriptions.add(conversationId);
+        void socket.timeout(5000).emitWithAck("conversation:join", { conversationId })
+          .then(result => { if (!result?.ok) subscriptions.delete(conversationId); })
+          .catch(() => subscriptions.delete(conversationId));
+      }
+    }
     async function loadConversations() {
       const additions = new Map<string, ConversationSummary>();
       conversationsLoading.current = additions;
+      setInboxState("loading");
       try {
         const rows: ConversationSummary[] = [];
         let cursor: string | null = null;
@@ -373,188 +272,172 @@ export default function Home() {
         if (!active || conversationsLoading.current !== additions) return;
         const newChats = [...additions.values()].reverse();
         const chats = [...newChats, ...rows.filter(row => !additions.has(row.id))];
+        knownConversations.current = new Set(chats.map(chat => chat.id));
         setConversations(chats);
+        setInboxState("ready");
         setSelectedId(current => current && chats.some(row => row.id === current) ? current : chats[0]?.id ?? null);
-        if (socket?.connected) {
-          for (const chat of chats) socket.emit("conversation:join", { conversationId: chat.id });
-        }
+        subscribe(knownConversations.current);
       } catch (error) {
         if (active && conversationsLoading.current === additions) {
-          setNotice(error instanceof Error ? authError(error.message) : "Couldn't load chats.");
+          setInboxState("failed");
         }
       } finally {
         if (conversationsLoading.current === additions) conversationsLoading.current = null;
       }
     }
+    retryInbox.current = () => { void loadConversations(); };
     void loadConversations();
-    fetch("/api/socket-token", { cache: "no-store" }).then(async response => {
-      if (!response.ok) throw new Error("unauthorized");
-      return response.json() as Promise<{ accessToken: string; accessExpiresAt: number }>;
-    }).then(({ accessToken, accessExpiresAt }) => {
-      if (!active) return;
-      const separateSocketUrl = process.env.NEXT_PUBLIC_SOCKET_URL;
-      const currentSocket = io(separateSocketUrl || window.location.origin, {
-        auth: { token: accessToken },
-        // Next's development proxy matches the path before the API's trailing slash.
-        addTrailingSlash: process.env.NODE_ENV !== "development" || Boolean(separateSocketUrl),
-        autoConnect: false,
-        reconnection: true,
-        reconnectionDelayMax: 5000,
-      });
-      socket = currentSocket;
-      socketRef.current = currentSocket;
-      setLiveSocket(currentSocket);
-      currentSocket.on("connect", () => {
-        setSocketOnline(true);
-        setConnectionVersion(version => version + 1);
-        void loadConversations();
-      });
-      currentSocket.on("disconnect", (reason: string) => {
-        setSocketOnline(false);
-        if (reason !== "io server disconnect" || !active) return;
-        void fetch("/api/session", { cache: "no-store" }).then(response => {
-          if (active && response.status === 401) clearAccount("Your session ended. Sign in again to continue.");
+    socket.on("connect", () => {
+      subscriptions.clear();
+      subscribe(knownConversations.current);
+      setConnectionVersion(version => version + 1);
+      void loadConversations();
+    });
+    socket.on("conversation:created", addConversation);
+    socket.on("conversation:invalidated", ({ conversationId }: { conversationId: string }) => {
+      subscriptions.delete(conversationId);
+      invalidate(conversationId);
+      void loadConversations();
+    });
+    socket.on("message:new", (message: PublicMessage) => {
+      addMessages(message.conversationId, [message]);
+      if (visibleChatRef.current === message.conversationId && document.visibilityState === "visible") {
+        void api("conversations/" + message.conversationId + "/read", {
+          method: "POST", body: JSON.stringify({ messageId: message.id }),
         }).catch(() => undefined);
-      });
-      currentSocket.on("conversation:created", addConversation);
-      currentSocket.on("conversation:invalidated", ({ conversationId }: { conversationId: string }) => {
-        syncCursors.current.delete(conversationId);
-        setTimelines(current => ({ ...current, [conversationId]: [] }));
-        setUnread(current => ({ ...current, [conversationId]: 0 }));
-        if (selectedRef.current === conversationId) setConnectionVersion(version => version + 1);
-        void loadConversations();
-      });
-      currentSocket.on("message:new", (message: PublicMessage) => {
-        addMessages(message.conversationId, [message]);
-        if (visibleChatRef.current === message.conversationId && document.visibilityState === "visible") {
-          void api("conversations/" + message.conversationId + "/read", {
-            method: "POST", body: JSON.stringify({ messageId: message.id }),
-          }).catch(() => undefined);
-        } else if (message.senderId !== userId) {
-          setUnread(current => ({ ...current, [message.conversationId]: (current[message.conversationId] ?? 0) + 1 }));
-        }
-      });
-      currentSocket.on("message:deleted", (event: MessageDeletedEvent) => {
-        setTimelines(current => {
-          const timeline = current[event.conversationId];
-          if (!timeline?.some(message => message.id === event.messageId)) return current;
-          return { ...current, [event.conversationId]: timeline.map(message => message.id === event.messageId
-            ? { ...message, content: "", attachment: null, reactions: [], deletedAt: event.deletedAt }
-            : message.replyTo?.id === event.messageId
-              ? { ...message, replyTo: { ...message.replyTo, content: "", deletedAt: event.deletedAt } } : message) };
-        });
-      });
-      currentSocket.on("message:updated", ({ message }: { message: PublicMessage }) => addMessages(message.conversationId, [message]));
-      currentSocket.on("message:hidden", ({ conversationId, messageIds }: { conversationId: string; messageIds: string[] }) =>
-        removeHidden(conversationId, messageIds));
-      currentSocket.on("group:updated", ({ conversation }: { conversation: ConversationSummary }) => addConversation(conversation));
-      currentSocket.on("group:member_added", () => void loadConversations());
-      currentSocket.on("group:member_removed", ({ conversationId, userId: removed }: { conversationId: string; userId: string }) => {
-        if (removed === userId) {
-          syncCursors.current.delete(conversationId);
-          setTimelines(current => ({ ...current, [conversationId]: [] }));
-        }
-        void loadConversations();
-      });
-      let refreshingSocket = false;
-      const refreshSocketSession = async () => {
-        if (refreshingSocket || !active) return;
-        refreshingSocket = true;
-        if (socketRefreshTimer) clearTimeout(socketRefreshTimer);
-        try {
-          const response = await fetch("/api/socket-token", { method: "POST", cache: "no-store" });
-          if (!response.ok) throw new Error("session_refresh_failed");
-          const next = await response.json() as { accessToken: string; accessExpiresAt: number };
-          if (!active || !socket) return;
-          socket.auth = { token: next.accessToken };
-          if (socket.connected) {
-            const result = await socket.timeout(4000).emitWithAck("session:authenticate", next.accessToken).catch(() => null);
-            if (!active) return;
-            if (!result?.ok) { socket.disconnect(); socket.connect(); }
-          } else socket.connect();
-          scheduleSocketRefresh(next.accessExpiresAt);
-        } catch {
-          if (active) socketRefreshTimer = setTimeout(() => void refreshSocketSession(), 30_000);
-        } finally { refreshingSocket = false; }
-      };
-      const scheduleSocketRefresh = (expiry: number) => {
-        if (socketRefreshTimer) clearTimeout(socketRefreshTimer);
-        const delay = Math.max(30_000, expiry - Date.now() - 60_000);
-        socketRefreshTimer = setTimeout(() => void refreshSocketSession(), delay);
-      };
-      currentSocket.on("connect_error", (error: Error) => {
-        if (error.message === "unauthorized") void refreshSocketSession();
-      });
-      scheduleSocketRefresh(accessExpiresAt);
-      currentSocket.connect();
-    }).catch(() => undefined);
+      } else if (message.senderId !== userId) {
+        setUnread(current => ({ ...current, [message.conversationId]: (current[message.conversationId] ?? 0) + 1 }));
+      }
+    });
+    socket.on("message:deleted", (event: MessageDeletedEvent) => {
+      const tombstones = deletedMessages.current.get(event.conversationId) ?? new Map<string, string>();
+      tombstones.set(event.messageId, event.deletedAt);
+      deletedMessages.current.set(event.conversationId, tombstones);
+      setTimelines(current => ({ ...current, [event.conversationId]: mergeMessages(
+        current[event.conversationId] ?? [], [], tombstones) }));
+    });
+    socket.on("message:updated", ({ message }: { message: PublicMessage }) => addMessages(message.conversationId, [message]));
+    socket.on("message:hidden", ({ conversationId, messageIds }: { conversationId: string; messageIds: string[] }) =>
+      removeHidden(conversationId, messageIds));
+    socket.on("group:updated", ({ conversation }: { conversation: ConversationSummary }) => addConversation(conversation));
+    socket.on("group:member_added", () => void loadConversations());
+    socket.on("group:member_removed", ({ conversationId, userId: removed }: { conversationId: string; userId: string }) => {
+      if (removed === userId) {
+        subscriptions.delete(conversationId);
+        knownConversations.current.delete(conversationId);
+        invalidate(conversationId);
+        setConversations(current => current.filter(chat => chat.id !== conversationId));
+      }
+      void loadConversations();
+    });
+    const connection = manageRealtime({
+      socket, acquire: acquireSocketToken, onState: setConnectionState, online: () => navigator.onLine,
+      confirmSession: checkSession,
+    });
+    retryConnection.current = connection.resume;
+    window.addEventListener("online", connection.resume);
+    window.addEventListener("offline", connection.offline);
+    void connection.start();
     return () => {
       active = false;
       conversationsLoading.current = null;
-      if (socketRefreshTimer) clearTimeout(socketRefreshTimer);
-      socket?.disconnect();
+      connection.stop();
+      socket.removeAllListeners();
+      window.removeEventListener("online", connection.resume);
+      window.removeEventListener("offline", connection.offline);
       socketRef.current = null;
-      setLiveSocket(null);
-      setSocketOnline(false);
+      retryInbox.current = () => undefined;
+      retryConnection.current = () => undefined;
     };
-  }, [addConversation, addMessages, clearAccount, removeHidden, userId]);
+  }, [addConversation, addMessages, checkSession, invalidate, removeHidden, userId]);
 
   useEffect(() => {
-    if (!userId || !selectedId || workspace !== "chats") { setHistoryLoading(false); return; }
+    if (!selectedId || workspace !== "chats") return;
     const controller = new AbortController();
     const { signal } = controller;
     const id = selectedId;
-    let attempts = 0;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const revision = currentRevision(id);
+    function current() { return !signal.aborted && scope.current && currentRevision(id) === revision; }
     async function refreshHistory() {
-      attempts++;
-      setHistoryLoading(true);
+      setHistory(value => ({ ...value, [id]: "loading" }));
       try {
         const socket = socketRef.current;
         if (socket?.connected) {
           const result = await socket.timeout(5000).emitWithAck("conversation:join", { conversationId: id });
-          if (!result.ok) throw new Error(result.error);
+          if (result?.error === "conversation_access_denied" || result?.error === "messaging_blocked") {
+            throw new ApiError(403, result.error);
+          }
+          if (result && !result.ok) throw new ApiError(503, "temporarily_unavailable");
         }
-        if (signal.aborted) return;
-        const savedCursor = syncCursors.current.get(id);
-        let cursor: string;
-        if (savedCursor === undefined) {
-          const baseline = await api<MessageSyncPage>(`conversations/${id}/sync`, { signal });
-          const page = await api<MessagePage>(`conversations/${id}/messages?limit=50`, { signal });
-          if (signal.aborted) return;
-          cursor = baseline.cursor;
-          addMessages(id, page.messages);
-          setOlderCursors(current => ({ ...current, [id]: page.nextCursor }));
-        } else cursor = savedCursor;
-        while (!signal.aborted) {
-          const changes: MessageSyncPage = await api<MessageSyncPage>(`conversations/${id}/sync?after=${encodeURIComponent(cursor)}`, { signal });
-          if (signal.aborted) return;
-          removeHidden(id, changes.removedMessageIds);
-          addMessages(id, changes.messages);
-          syncCursors.current.set(id, changes.cursor);
-          if (!changes.hasMore) break;
-          if (changes.cursor === cursor) throw new Error("invalid_sync_cursor");
-          cursor = changes.cursor;
-        }
+        if (!current()) return;
+        await syncTimeline({
+          conversationId: id, cursor: syncCursors.current.get(id), signal, request: api,
+          onPage: page => {
+            if (!current()) return;
+            addMessages(id, page.messages);
+            setOlderCursors(value => ({ ...value, [id]: page.nextCursor }));
+          },
+          onChanges: changes => {
+            if (!current()) return;
+            removeHidden(id, changes.removedMessageIds);
+            addMessages(id, changes.messages);
+            syncCursors.current.set(id, changes.cursor);
+          },
+        });
+        if (current()) setHistory(value => ({ ...value, [id]: "ready" }));
       } catch (error) {
-        if (signal.aborted) return;
-        const code = error instanceof Error ? error.message : "";
-        if (code === "conversation_access_denied" || code === "messaging_blocked") {
+        if (!current()) return;
+        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
           syncCursors.current.delete(id);
-          setTimelines(current => ({ ...current, [id]: [] }));
-          setNotice("You no longer have access to messages in this chat.");
-        } else if (socketRef.current?.connected) {
-          if (attempts < 3) retryTimer = setTimeout(() => void refreshHistory(), 1500 * attempts);
-          else setNotice("Couldn't load messages. Select this chat to retry.");
+          setTimelines(value => ({ ...value, [id]: [] }));
+          setOlderCursors(value => ({ ...value, [id]: null }));
+          setHistory(value => ({ ...value, [id]: "denied" }));
+        } else {
+          setHistory(value => ({ ...value, [id]: error instanceof ApiError && error.retryable ? "unavailable" : "failed" }));
         }
-      } finally { if (!signal.aborted) setHistoryLoading(false); }
+      }
     }
     void refreshHistory();
-    setUnread(current => ({ ...current, [selectedId]: 0 }));
-    return () => { controller.abort(); clearTimeout(retryTimer); };
-  }, [addMessages, connectionVersion, removeHidden, selectedId, userId, workspace]);
+    return () => controller.abort();
+  }, [addMessages, connectionVersion, currentRevision, historyRetry, removeHidden, selectedId, workspace]);
+
+  useEffect(() => {
+    if (!socketOnline) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // Replay visited, inactive chats sequentially. The visible chat owns its own replay and loading state.
+    async function catchUp() {
+      for (const [id, cursor] of Array.from(syncCursors.current)) {
+        if (signal.aborted) return;
+        if (workspace === "chats" && id === selectedId) continue;
+        const revision = currentRevision(id);
+        const current = () => !signal.aborted && scope.current && currentRevision(id) === revision;
+        try {
+          await syncTimeline({
+            conversationId: id, cursor, signal, request: api,
+            onPage: page => {
+              if (!current()) return;
+              addMessages(id, page.messages);
+              setOlderCursors(value => ({ ...value, [id]: page.nextCursor }));
+            },
+            onChanges: changes => {
+              if (!current()) return;
+              removeHidden(id, changes.removedMessageIds);
+              addMessages(id, changes.messages);
+              syncCursors.current.set(id, changes.cursor);
+            },
+          });
+        } catch (error) {
+          if (current() && error instanceof ApiError && (error.status === 403 || error.status === 404)) invalidate(id);
+        }
+      }
+    }
+    void catchUp();
+    return () => controller.abort();
+  }, [addMessages, connectionVersion, currentRevision, invalidate, removeHidden, selectedId, socketOnline, workspace]);
 
   const newestMessageId = messages.at(-1)?.id;
+  const pendingCount = Object.values(outbox).filter(entry => entry.conversationId === selectedId).length;
   useEffect(() => {
     if (!userId || !selectedId || !newestMessageId || workspace !== "chats" ||
         (!mobileChatOpen && window.matchMedia("(max-width: 760px)").matches)) return;
@@ -569,7 +452,7 @@ export default function Home() {
 
   useEffect(() => {
     setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setMessageAction(null);
-    setReplyTarget(null); setForwardTargets([]); setEditTarget(null); setDetailsOpen(false); setDraft("");
+    setReplyTarget(null); setForwardTargets([]); setEditTarget(null); setDetailsOpen(false);
     followTail.current = true;
   }, [selectedId, userId]);
 
@@ -584,7 +467,7 @@ export default function Home() {
 
   useEffect(() => {
     if (followTail.current) bottomRef.current?.scrollIntoView({ block: "end", behavior: "instant" });
-  }, [mobileChatOpen, newestMessageId, selectedId, workspace]);
+  }, [mobileChatOpen, newestMessageId, pendingCount, selectedId, workspace]);
 
   function navigate(view: Workspace, conversationId?: string) {
     const hash = conversationId ? `#chat/${conversationId}` : `#${view}`;
@@ -598,9 +481,11 @@ export default function Home() {
     if (!id || olderLoading) return;
     const before = olderCursors[id];
     if (!before) return;
+    const revision = currentRevision(id);
     setOlderLoading(true);
     try {
       const page = await api<MessagePage>(`conversations/${id}/messages?before=${encodeURIComponent(before)}`);
+      if (!scope.current || currentRevision(id) !== revision) return;
       const scroller = scrollRef.current;
       if (scroller && selectedRef.current === id) scrollAnchor.current = { id, top: scroller.scrollTop, height: scroller.scrollHeight };
       addMessages(id, page.messages);
@@ -615,6 +500,7 @@ export default function Home() {
       const conversation = await api<ConversationSummary>("conversations/direct", {
         method: "POST", body: JSON.stringify({ userId: person.id }),
       });
+      if (!scope.current) return;
       addConversation(conversation);
       setSelectedId(conversation.id);
       navigate("chats", conversation.id);
@@ -630,6 +516,7 @@ export default function Home() {
       const conversation = await api<ConversationSummary>("conversations/groups", {
         method: "POST", body: JSON.stringify({ title, userIds: people.map(person => person.id) }),
       });
+      if (!scope.current) return;
       addConversation(conversation);
       setSelectedId(conversation.id);
       navigate("chats", conversation.id);
@@ -639,50 +526,53 @@ export default function Home() {
     finally { setWorking(false); }
   }
 
-  async function sendMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!selectedId || !draft.trim() || working) return;
-    const content = draft.trim();
-    const conversationId = selectedId;
-    const replyToMessageId = replyTarget?.id;
-    setWorking(true);
+  async function transmit(attempt: MessageAttempt) {
+    const { conversationId, clientMessageId, content, replyToMessageId, file } = attempt;
+    if (!scope.current || sending.current.has(clientMessageId)) return;
+    const revision = currentRevision(conversationId);
+    const current = () => scope.current && currentRevision(conversationId) === revision;
+    sending.current.add(clientMessageId);
     try {
-      const message = await api<PublicMessage>(`conversations/${conversationId}/messages`, {
-        method: "POST", body: JSON.stringify({ clientMessageId: crypto.randomUUID(), content, replyToMessageId }),
+      const message = await sendAttempt(attempt, () => file
+        ? api<PublicMessage>(`conversations/${conversationId}/attachments`, {
+          method: "POST", body: file,
+          headers: { "Content-Type": file.type, "X-File-Name": encodeURIComponent(file.name),
+            "X-Client-Message-Id": clientMessageId, ...(replyToMessageId ? { "X-Reply-To-Message-Id": replyToMessageId } : {}) },
+        })
+        : api<PublicMessage>(`conversations/${conversationId}/messages`, {
+          method: "POST", body: JSON.stringify({ clientMessageId, content, replyToMessageId }),
+        }), entry => {
+        if (!current()) return;
+        setOutbox(value => entry.status !== "pending" && !value[clientMessageId]
+          ? value : { ...value, [clientMessageId]: entry });
       });
-      addMessages(conversationId, [message]);
-      if (selectedRef.current === conversationId) {
-        setDraft(current => current.trim() === content ? "" : current);
-        setReplyTarget(current => current?.id === replyToMessageId ? null : current);
-      }
+      if (current()) addMessages(conversationId, [message]);
     } catch (error) {
-      setNotice(error instanceof Error ? authError(error.message) : "Message couldn't be sent.");
-    } finally { setWorking(false); }
+      if (current()) setNotice(error instanceof Error ? authError(error.message) : "Message couldn't be sent.");
+    } finally { sending.current.delete(clientMessageId); }
   }
 
-  async function uploadFile(file: File) {
+  function sendMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedId || !draft.trim() || working) return;
+    const conversationId = selectedId;
+    const attempt = createMessageAttempt({ conversationId, content: draft.trim(), replyToMessageId: replyTarget?.id });
+    setDrafts(value => ({ ...value, [conversationId]: "" }));
+    setReplyTarget(null);
+    void transmit(attempt);
+  }
+
+  function uploadFile(file: File) {
+    if (fileRef.current) fileRef.current.value = "";
     if (!selectedId || working) return;
     const supported = new Set(["image/jpeg", "image/png", "image/webp", "video/mp4", "audio/mpeg", "audio/wav", "application/pdf"]);
     if (!supported.has(file.type)) { setNotice("That file type isn't supported yet."); return; }
-    setWorking(true);
-    setNotice("");
-    try {
-      const response = await fetch(`/api/backend/conversations/${selectedId}/attachments`, {
-        method: "POST",
-        headers: { "Content-Type": file.type, "X-File-Name": encodeURIComponent(file.name), "X-Client-Message-Id": crypto.randomUUID(),
-          ...(replyTarget ? { "X-Reply-To-Message-Id": replyTarget.id } : {}) },
-        body: file,
-      });
-      const payload = await response.json() as PublicMessage & { error?: string };
-      if (!response.ok) throw new Error(payload.error ?? "upload_failed");
-      addMessages(selectedId, [payload]);
-      if (selectedRef.current === selectedId) setReplyTarget(null);
-    } catch (error) { setNotice(error instanceof Error ? authError(error.message) : "File couldn't be uploaded."); }
-    finally { setWorking(false); if (fileRef.current) fileRef.current.value = ""; }
+    setReplyTarget(null);
+    void transmit(createMessageAttempt({ conversationId: selectedId, content: "", file, replyToMessageId: replyTarget?.id }));
   }
 
   async function logout(everywhere: boolean) {
-    const response = await fetch(everywhere ? "/api/session?all=1" : "/api/session", { method: "DELETE" });
+    const response = await withSessionLock(() => fetch(everywhere ? "/api/session?all=1" : "/api/session", { method: "DELETE" }));
     if (!response.ok) throw new Error("sign_out_failed");
     socketRef.current?.disconnect();
     clearAccount();
@@ -690,7 +580,7 @@ export default function Home() {
 
   async function saveProfile(values: ProfileFields) {
     const profile = await api<PublicUser>("users/me", { method: "PATCH", body: JSON.stringify(values) });
-    setUser(profile);
+    if (scope.current) onProfile(profile);
   }
 
   function toggleMessage(id: string) {
@@ -709,6 +599,8 @@ export default function Home() {
 
   async function deleteMessages(scope: "mine" | "everyone") {
     if (working || !deleteTargets.length || !selectedId) return;
+    const id = selectedId;
+    const revision = currentRevision(id);
     if (scope === "everyone" && deleteTargets.some(message => message.senderId !== userId)) return;
     setWorking(true);
     setActionError("");
@@ -717,7 +609,8 @@ export default function Home() {
         const result = await api<{ messageIds: string[] }>(`conversations/${selectedId}/messages/hide`, {
           method: "POST", body: JSON.stringify({ messageIds: deleteTargets.map(message => message.id) }),
         });
-        removeHidden(selectedId, result.messageIds);
+        if (currentRevision(id) !== revision) return;
+        removeHidden(id, result.messageIds);
         setSelectedMessages(current => current.filter(id => !result.messageIds.includes(id)));
         setDeleteTargets([]);
         setNotice(result.messageIds.length === 1 ? "Message removed from your view." : "Messages removed from your view.");
@@ -727,7 +620,7 @@ export default function Home() {
     }
     const results = await Promise.allSettled(deleteTargets.map(async message => {
       const deleted = await api<PublicMessage>(`conversations/${message.conversationId}/messages/${message.id}`, { method: "DELETE" });
-      addMessages(message.conversationId, [deleted]);
+      if (currentRevision(id) === revision) addMessages(message.conversationId, [deleted]);
       return message.id;
     }));
     const removed = new Set(results.flatMap(result => result.status === "fulfilled" ? [result.value] : []));
@@ -754,6 +647,7 @@ export default function Home() {
     if (working || !forwardDestination || !forwardTargets.length) return;
     setWorking(true); setForwardError("");
     const count = forwardTargets.length;
+    const revision = currentRevision(forwardDestination);
     try {
       for (const message of forwardTargets) {
         const key = `${forwardDestination}:${message.id}`;
@@ -762,6 +656,7 @@ export default function Home() {
         const copy = await api<PublicMessage>(`conversations/${message.conversationId}/messages/${message.id}/forward`, {
           method: "POST", body: JSON.stringify({ conversationId: forwardDestination, clientMessageId }),
         });
+        if (!scope.current || currentRevision(forwardDestination) !== revision) return;
         addMessages(forwardDestination, [copy]);
       }
       setForwardTargets([]); setSelecting(false); setSelectedMessages([]);
@@ -774,10 +669,12 @@ export default function Home() {
     event.preventDefault();
     if (!editTarget || !editDraft.trim() || working) return;
     setWorking(true); setActionError("");
+    const revision = currentRevision(editTarget.conversationId);
     try {
       const updated = await api<PublicMessage>(`conversations/${editTarget.conversationId}/messages/${editTarget.id}`, {
         method: "PUT", body: JSON.stringify({ content: editDraft.trim() }),
       });
+      if (currentRevision(updated.conversationId) !== revision) return;
       addMessages(updated.conversationId, [updated]);
       setEditTarget(null);
     } catch { setActionError("Couldn't save this edit. Try again."); }
@@ -796,12 +693,12 @@ export default function Home() {
         !window.matchMedia("(pointer: coarse)").matches) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
   }
 
-  if (!authChecked) return <main className="boot-screen"><span className="brand-mark"><Icon name="message" /></span><span className="spinner spinner-dark" /></main>;
-  if (!user) return <AuthScreen notice={accountNotice} onAuthenticated={profile => { setAccountNotice(""); setUser(profile); }} />;
-
   const callConversation = call.view && conversations.find(row => row.id === call.view?.conversationId);
   const callName = callConversation ? conversationName(callConversation, user.id) : "Chat contact";
-  const closedChat = selected?.type === "direct" && selected.participants.length < 2;
+  const closedChat = historyState === "denied" || selected?.type === "direct" && selected.participants.length < 2;
+  const pendingMessages = Object.values(outbox).filter(entry => entry.conversationId === selectedId && entry.status !== "sent");
+  const connectionText = connectionLabel[connectionState];
+  const canRetryConnection = connectionState === "offline" || connectionState === "unavailable";
 
   return <main className={`messenger workspace-${workspace}${mobileChatOpen ? " mobile-chat-open" : ""}${compact ? " compact-messages" : ""}`}>
     <a className="skip-link" href="#main-content" onClick={event => {
@@ -846,9 +743,13 @@ export default function Home() {
             <span className="conversation-meta">{latest && <time dateTime={latest.createdAt}>{timeLabel(latest.createdAt)}</time>}{unread[conversation.id] ? <b className="unread-count" aria-label={`${unread[conversation.id]} unread`}>{unread[conversation.id]}</b> : null}</span>
           </button></div>;
         })}
-        {!visibleConversations.length && <div className="empty-list"><span className="empty-icon"><Icon name="search" size={22} /></span><strong>{sidebarQuery ? "No matches" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal("chat")}>Find someone <span>→</span></button>}</div>}
+        {!visibleConversations.length && inboxState === "loading" && <div className="empty-list" role="status">Loading conversations…</div>}
+        {inboxState === "failed" && <div className="empty-list" role="status"><strong>Conversations couldn't load.</strong><button type="button" className="text-button" onClick={() => retryInbox.current()}>Retry conversations</button></div>}
+        {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name="search" size={22} /></span><strong>{sidebarQuery ? "No matches" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal("chat")}>Find someone <span>→</span></button>}</div>}
       </div>
-      <div className="sidebar-bottom"><div className={`connection-indicator ${socketOnline ? "is-online" : ""}`}><span />{socketOnline ? "Connected" : "Reconnecting…"}</div><span className="sidebar-user">Signed in as <strong>{user.displayName}</strong></span></div>
+      <div className="sidebar-bottom"><div className={`connection-indicator ${socketOnline ? "is-online" : ""}`}><span />{connectionText}</div>
+        {canRetryConnection ? <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>
+          : <span className="sidebar-user">Signed in as <strong>{user.displayName}</strong></span>}</div>
     </aside>}
 
     <section ref={mainContentRef} className={workspace === "chats" ? `chat-panel ${selected ? "has-chat" : ""}` : "workspace-panel"} aria-label={workspace === "chats" ? "Conversation" : workspace === "calls" ? "Calls" : "Settings"} id="main-content" tabIndex={-1}>
@@ -863,7 +764,6 @@ export default function Home() {
           <Avatar name={conversationName(selected, user.id)} size="md" />
           <div className="chat-heading"><h2>{conversationName(selected, user.id)}</h2><span>{conversationSubtitle(selected, user.id)}</span></div>
           <div className="header-tools">
-            <span className={`connection-indicator header-connection ${socketOnline ? "is-online" : ""}`}><span />{socketOnline ? historyLoading ? "Catching up…" : "Live" : "Offline"}</span>
             {selected.type === "direct" && !closedChat && <>
               <button className="icon-button chat-tool" type="button" aria-label="Voice call" title="Voice call" disabled={!socketOnline || !!call.view} onClick={() => void call.start(selected.id, "voice")}><Icon name="phone" /></button>
               <button className="icon-button chat-tool" type="button" aria-label="Video call" title="Video call" disabled={!socketOnline || !!call.view} onClick={() => void call.start(selected.id, "video")}><Icon name="video" /></button>
@@ -872,6 +772,11 @@ export default function Home() {
             <button className="icon-button chat-tool details-button" type="button" aria-label="Conversation details" title="Conversation details" onClick={() => setDetailsOpen(true)}><Icon name="more" /></button>
           </div>
         </header>
+        <div className="chat-connection">
+          <span role="status" className={`connection-indicator ${socketOnline ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : socketOnline && historyLoading ? "Catching up…" : connectionText}</span>
+          {sessionUnavailable && <button type="button" className="text-button" onClick={() => checkSession()}>Retry session</button>}
+          {!sessionUnavailable && canRetryConnection && <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>}
+        </div>
         {selecting && <div className="message-selection" aria-label="Message selection actions">
           <span role="status">{pickedMessages.length} selected</span>
           <button className="quiet-button" type="button" disabled={pickedMessages.length !== 1 || !!closedChat} onClick={() => chooseReply(pickedMessages[0])}>Reply</button>
@@ -885,8 +790,14 @@ export default function Home() {
           followTail.current = list.scrollHeight - list.scrollTop - list.clientHeight < 96;
         }}>
           {!!olderCursors[selected.id] && <div className="chat-date"><button className="quiet-button" type="button" disabled={olderLoading} onClick={() => void loadOlder()}>{olderLoading ? "Loading…" : "Load earlier messages"}</button></div>}
-          {!messages.length && !historyLoading && <div className="chat-date"><span>No messages yet</span></div>}
-          {!!messages.length && <div className="message-spacer" aria-hidden="true" />}
+          {!messages.length && historyLoading && <div className="chat-date" role="status"><span>Loading messages…</span></div>}
+          {historyState === "denied" && <div className="chat-date" role="status"><span>You no longer have access to these messages.</span></div>}
+          {(historyState === "unavailable" || historyState === "failed") && <div className="history-feedback" role="status">
+            <span>{historyState === "unavailable" ? "Message history is temporarily unavailable." : "Messages couldn't load."}{messages.length > 0 && " Showing previously loaded messages."}</span>
+            <button type="button" className="quiet-button" onClick={() => setHistoryRetry(value => value + 1)}>Retry messages</button>
+          </div>}
+          {!messages.length && !pendingMessages.length && historyState === "ready" && <div className="chat-date"><span>No messages yet</span></div>}
+          {(messages.length > 0 || pendingMessages.length > 0) && <div className="message-spacer" aria-hidden="true" />}
           {messages.map(message => {
             const mine = message.senderId === user.id;
             const checked = selectedMessages.includes(message.id);
@@ -910,6 +821,18 @@ export default function Home() {
               </div>
             </article>;
           })}
+          {pendingMessages.map(entry => <article className="message-line mine" key={entry.clientMessageId}>
+            <div className="message-stack"><div className="message-bubble">
+              <p>{entry.file?.name ?? entry.content}</p>
+              <span className="message-time" role="status">{entry.status === "failed" ? "Send failed" : "Sending…"}</span>
+            </div>
+            {entry.status === "failed" && !closedChat && <div className="outbox-actions">
+              <button type="button" className="quiet-button" onClick={() => void transmit(entry)}>Retry send</button>
+              <button type="button" className="quiet-button" onClick={() => setOutbox(value => {
+                const next = { ...value }; delete next[entry.clientMessageId]; return next;
+              })}>Dismiss failed send</button>
+            </div>}</div>
+          </article>)}
           <div ref={bottomRef} />
         </div>
         {closedChat ? <p className="chat-closed">This chat is read-only.</p> : <form className="composer" onSubmit={sendMessage}>
@@ -917,7 +840,7 @@ export default function Home() {
             <button className="icon-button" type="button" aria-label="Cancel reply" onClick={() => setReplyTarget(null)}><Icon name="close" size={17} /></button></div>}
           <input ref={fileRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" accept="image/jpeg,image/png,image/webp,video/mp4,audio/mpeg,audio/wav,application/pdf" onChange={event => { const file = event.currentTarget.files?.[0]; if (file) void uploadFile(file); }} />
           <button className="icon-button attach-button" type="button" aria-label="Attach a file" title="Attach a file" disabled={working} onClick={() => fileRef.current?.click()}><Icon name="paperclip" /></button>
-          <textarea ref={composerRef} value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
+          <textarea ref={composerRef} value={draft} onChange={event => { const value = event.target.value; setDrafts(current => ({ ...current, [selected.id]: value })); }} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
           <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>
           <button className="send-button" type="submit" aria-label="Send message" title="Send message" disabled={!draft.trim() || working}><Icon name="send" size={18} /></button>
         </form>}

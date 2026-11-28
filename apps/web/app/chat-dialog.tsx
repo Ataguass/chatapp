@@ -12,8 +12,16 @@ export function ChatDialog({ title, onClose, children }: {
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!element.open) element.showModal();
-    return () => { if (element.open) element.close(); };
+    return () => {
+      if (element.open) element.close();
+      requestAnimationFrame(() => {
+        if (trigger?.isConnected && document.activeElement === document.body && !document.querySelector("dialog[open]")) {
+          trigger.focus({ preventScroll: true });
+        }
+      });
+    };
   }, []);
 
   return <dialog ref={dialog} className="chat-dialog" aria-labelledby={titleId}

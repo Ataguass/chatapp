@@ -5,7 +5,12 @@
   "scripts": {
     "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
-    "start": "next start --hostname 127.0.0.1"
+    "start": "next start --hostname 127.0.0.1",
+    "typecheck": "tsc --noEmit --incremental false",
+    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/unit/*.test.ts",
+    "test:integration": "node test/support/run-local.mjs integration",
+    "test:browser": "node test/support/run-local.mjs browser",
+    "test": "pnpm run test:unit && node test/support/run-local.mjs"
   },
   "dependencies": {
     "@firebase/app": "0.16.2",
