@@ -1,5 +1,7 @@
 # Chatapp v1.0.0-rc.1 release verification
 
+See the [RC2 security and story-expiry review](rc2-security-review.md) for the follow-up candidate and current deployment gates.
+
 Stage A is local release preparation. The approved application revision is `708ec5a49935d5b8b38728e4bf9a09cfb8710e05`. The Phase 5 verification revision is `39c0182268193bd00c452f3df6386550ca3af631`. The annotated local tag `v1.0.0-rc.1` points to the application revision. The branch is `codex/chatapp-phase-5`.
 
 ## History and merge plan

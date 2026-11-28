@@ -4,7 +4,7 @@ The backend foundation includes username/password authentication, profiles and d
 
 ## Start locally
 
-Use Node.js 22.18 or newer on the 22.x or 24.x line, pnpm 10.32.1, PostgreSQL 16 and Redis 7. Start with a dedicated PostgreSQL database owned by your development role and a reachable Redis instance. The API uses the PostgreSQL `public` schema.
+Use Node.js 22.18 or newer on the 22.x or 24.x line, pnpm 10.34.9, PostgreSQL 16 and Redis 7. Start with a dedicated PostgreSQL database owned by your development role and a reachable Redis instance. The API uses the PostgreSQL `public` schema.
 
 1. Run `corepack enable` if pnpm is unavailable. From the repository root, run `pnpm install --frozen-lockfile`.
 2. Copy `server/.env.example` to `server/.env` and restrict the copy with `chmod 600 server/.env`. Set `DATABASE_URL` and `REDIS_URL` to the credentials of your development services. URL-encode reserved characters in credentials.

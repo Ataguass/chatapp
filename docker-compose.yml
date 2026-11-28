@@ -2,7 +2,7 @@ name: messaging-platform
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     restart: unless-stopped
     environment:
       POSTGRES_DB: messaging
@@ -27,7 +27,10 @@ services:
         max-file: "3"
 
   redis:
-    image: redis:7.4-alpine
+    build:
+      context: infrastructure/redis
+    image: chatapp-redis:7.4.12-zlib-patched
+    user: "1000:1000"
     restart: unless-stopped
     entrypoint: ["/bin/sh", "-ec"]
     command:
@@ -47,6 +50,8 @@ services:
       start_period: 5s
     cpus: 0.25
     mem_limit: 256m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     logging: *logging
 
   api:
@@ -112,7 +117,9 @@ services:
 
   migrate:
     profiles: [maintenance]
-    build: *api_build
+    build:
+      <<: *api_build
+      target: maintenance
     command: ["node", "scripts/prisma.ts", "deploy"]
     environment:
       MIGRATION_DATABASE_URL_FILE: /run/secrets/migration_database_url

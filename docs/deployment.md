@@ -94,7 +94,7 @@ Follow the Phase 1 procedure below for a fresh install or an existing-volume upg
 
 ```bash
 "${compose[@]}" config --quiet
-"${compose[@]}" build api migrate web
+"${compose[@]}" build api migrate redis web
 # Complete the role, media and migration steps below before starting these services.
 "${compose[@]}" up -d --no-build --wait api web
 curl -fsS http://127.0.0.1:4080/health/ready
@@ -177,13 +177,13 @@ Refresh the Oracle inventory before an approved deployment. The recorded host ha
 
 Use the same Compose project throughout. For the beta, set `project=chatapp-beta` and use the beta Compose array above. On a fresh install, generate all secrets with `bash infrastructure/scripts/create-compose-secrets.sh`. For an upgrade, take a verified backup using the currently deployed release first. Stop its API and web, retain its images and credentials in that release directory, and carry the existing private `secrets/` files into the new release. Run `bash infrastructure/scripts/create-compose-secrets.sh --upgrade` once in the new release to add the runtime and migration credentials. The old bootstrap password and Redis credentials continue to work with their volumes.
 
-The API and migration image use UID/GID `1000:1000`. On Linux, ensure `runtime_database_url`, `redis_url`, `migration_database_url`, and any mounted provider or TURN credential are readable by that UID, with private file permissions. Compose file secrets are bind mounts. For an installation whose release operator already has UID 1000, owner-readable files are sufficient. Keep the bootstrap database password with the original Compose setup. The API service mounts only the runtime database credential. The one-shot migration service mounts only its migration database credential.
+The API and maintenance images use UID/GID `1000:1000`. Redis also runs as `1000:1000` under the Compose command. On Linux, ensure `runtime_database_url`, `redis_url`, `redis_password`, `migration_database_url`, and any mounted provider or TURN credential are readable by that UID, with private file permissions. Compose file secrets are bind mounts. For an installation whose release operator already has UID 1000, owner-readable files are sufficient. Keep the bootstrap database password with the original Compose setup. The API service mounts only the runtime database credential. The one-shot migration service mounts only its migration database credential and uses the `maintenance` build target.
 
 ```bash
 project=chatapp-backend
 compose=(docker compose -p "$project" -f docker-compose.yml)
 "${compose[@]}" config --quiet
-"${compose[@]}" build api migrate
+"${compose[@]}" build api migrate redis
 "${compose[@]}" up -d --wait postgres redis
 
 # Existing volumes only. Use the locally built or loaded Phase 1 API image.

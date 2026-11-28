@@ -23,8 +23,9 @@ services:
       - default
       - group_media
   livekit:
-    # livekit-server v1.13.11
-    image: livekit/livekit-server@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    build:
+      context: infrastructure/livekit
+    image: chatapp-livekit:1.13.11-security
     profiles: [group-staging]
     user: "65532:65532"
     command: [--config, /run/secrets/livekit_config]

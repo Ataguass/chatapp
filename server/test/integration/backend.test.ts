@@ -289,13 +289,59 @@ test("story audience changes, blocks and server-side expiry also govern download
   assert.deepEqual(viewers.map(entry => entry.user.id), [outsider.id]);
   await request(`/users/${outsider.id}/block`, author.token, { method: "POST" });
   assert.equal((await request(download, outsider.token)).status, 404);
-  await db.story.update({ where: { id: inviteOnly.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+  await db.$executeRaw`UPDATE stories SET expires_at = clock_timestamp() - interval '10 minutes' WHERE id = ${inviteOnly.id}::uuid`;
   assert.equal((await request(download, author.token)).status, 404);
   const cleanup = createMediaCleanup(db, storage, () => {});
   try { await cleanup.sweep(); }
   finally { await cleanup.close(); }
   assert.equal(await db.story.count({ where: { id: inviteOnly.id } }), 0);
   assert.equal(await db.storyView.count({ where: { storyId: inviteOnly.id } }), 0);
+});
+
+test("story expiry follows PostgreSQL despite a backward application clock and pending cleanup", async t => {
+  const author = await actor(), viewer = await actor();
+  await payload(await request("/stories/privacy", author.token, json("PATCH", { visibility: "everyone", userIds: [] })), 200);
+  const clientId = randomUUID();
+  const story = await payload(await request("/stories/media", author.token, upload(clientId)), 201);
+  const download = story.media.downloadPath.slice(3);
+  assert.equal((await request(download, viewer.token, { headers: { Range: "bytes=0-1" } })).status, 206);
+  const { storageKey } = await db.story.findUniqueOrThrow({ where: { id: story.id }, select: { storageKey: true } });
+  const [{ cutoff }] = await db.$queryRaw<{ cutoff: Date }[]>`
+    UPDATE stories SET expires_at = clock_timestamp() - interval '10 minutes'
+    WHERE id = ${story.id}::uuid RETURNING expires_at AS cutoff`;
+  t.mock.timers.enable({ apis: ["Date"], now: cutoff.getTime() - 60_000 });
+  try {
+    for (const token of [author.token, viewer.token]) {
+      const feed = await payload(await request("/stories/feed", token), 200);
+      assert.ok(!feed.stories.some((entry: { id: string }) => entry.id === story.id));
+      assert.equal((await request(`/stories/${story.id}`, token)).status, 404);
+      assert.equal((await request(download, token)).status, 404);
+      assert.equal((await request(download, token, { method: "HEAD" })).status, 404);
+      assert.equal((await request(download, token, { headers: { Range: "bytes=0-1" } })).status, 404);
+      assert.equal((await request(`/stories/${story.id}/views`, token, { method: "POST" })).status, 404);
+    }
+    assert.equal((await request(`/stories/${story.id}/viewers`, author.token)).status, 404);
+    const retry = await payload(await request("/stories/media", author.token, upload(clientId)), 409);
+    assert.equal(retry.error, "story_expired");
+    assert.equal(await db.story.count({ where: { id: story.id } }), 1);
+    assert.equal(await db.storyView.count({ where: { storyId: story.id } }), 0);
+    assert.ok(storageKey && (await readdir(storage)).includes(storageKey));
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test("an expired story stays expired when a later PostgreSQL clock sample moves backward", async () => {
+  const expiresAt = new Date("2026-01-01T12:00:00Z");
+  const samples = [expiresAt, new Date(expiresAt.getTime() - 60_000)];
+  const service = createStoryService({
+    story: { findFirst: async () => ({ expiresAt }) },
+    $queryRaw: async () => [{ now: samples.shift() }],
+  } as unknown as PrismaClient, media);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(service.get(randomUUID(), randomUUID()), { status: 404, code: "story_not_found" });
+  }
+  assert.equal(samples.length, 0);
 });
 
 test("account deletion removes personal records and preserves the other member's messages", async () => {
