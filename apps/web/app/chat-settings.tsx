@@ -92,7 +92,7 @@ export function ChatSettings({ user, compact, onDensityChange, onSave, onSignOut
     {section === "Appearance" && <section className="workspace-card workspace-settings-card appearance-card" aria-label="Appearance">
       <h2>Appearance</h2><p className="field-hint">These preferences apply to this browser.</p>
       <ThemePicker />
-      <label className="account-toggle"><input type="checkbox" checked={compact} onChange={event => onDensityChange(event.target.checked)} /> Compact messages</label>
+      <label className="account-toggle conversation-toggle"><input type="checkbox" role="switch" checked={compact} onChange={event => onDensityChange(event.target.checked)} /> Compact messages</label>
     </section>}
     {section === "Privacy" && <>
       <section className="workspace-card workspace-settings-card" aria-label="Blocked accounts" aria-busy={loading}>
@@ -115,7 +115,7 @@ export function ChatSettings({ user, compact, onDensityChange, onSave, onSignOut
     </>}
     {section === "Notifications" && <section className="workspace-card workspace-settings-card" aria-label="Notifications" aria-busy={loading || busy}>
       <h2>Message notifications</h2>
-      <label className="account-toggle"><input type="checkbox" checked={pushEnabled === true} disabled={loading || busy || pushEnabled === null} onChange={event => {
+      <label className="account-toggle conversation-toggle"><input type="checkbox" role="switch" checked={pushEnabled === true} disabled={loading || busy || pushEnabled === null} onChange={event => {
         const checked = event.target.checked;
         void run(async () => {
           const previous = pushEnabled;

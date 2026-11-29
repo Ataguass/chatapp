@@ -5,13 +5,13 @@ import type { ConversationSummary, PublicMessage, PublicUser } from "@messaging/
 import { api } from "../lib/client-api";
 import { ApiError } from "../lib/http-error";
 import { ChatDialog } from "./chat-dialog";
-import { Avatar, SkeletonList } from "./ui";
+import { Avatar, ContextActions, SkeletonList } from "./ui";
 import { ConversationMedia } from "./conversation-media";
 
 type Member = { user: PublicUser; role: "owner" | "admin" | "member" };
 type Invite = { id: string; expiresAt: string; maxUses: number; useCount: number; revokedAt: string | null };
 
-export function ConversationDetails({ conversation, userId, membershipVersion, messages, hasOlder, olderLoading, historyLoading, onLoadOlder, onClose, onUpdated, onLeft }: {
+export function ConversationDetails({ conversation, userId, membershipVersion, messages, hasOlder, olderLoading, historyLoading, onLoadOlder, onOpenMedia, onClose, onUpdated, onLeft }: {
   conversation: ConversationSummary;
   userId: string;
   membershipVersion: string;
@@ -20,6 +20,7 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
   olderLoading: boolean;
   historyLoading: boolean;
   onLoadOlder: () => Promise<void>;
+  onOpenMedia: (id: string) => void;
   onClose: () => void;
   onUpdated: (conversation: ConversationSummary) => void;
   onLeft: () => void;
@@ -113,11 +114,11 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
 
   return <ChatDialog title={group ? "Group details" : "Chat details"} presentation="details" onClose={() => { if (!busy) onClose(); }}>
     <div className="dialog-content-stack" aria-busy={busy}>
-      <div className="profile-summary"><Avatar name={group ? conversation.title ?? "Group" : peer?.displayName ?? "Deleted account"} src={group ? undefined : peer?.avatarUrl} size="lg" /><div>
+      <div className="profile-summary conversation-identity"><Avatar name={group ? conversation.title ?? "Group" : peer?.displayName ?? "Deleted account"} src={group ? undefined : peer?.avatarUrl} size="lg" /><div>
         <h3>{group ? conversation.title : peer?.displayName ?? "Deleted account"}</h3>
         <p>{group ? `${conversation.participants.length} members` : peer ? `@${peer.username}` : "Read-only chat"}</p>
       </div></div>
-      {settings && <label className="account-toggle"><input type="checkbox" checked={settings.pushMuted} disabled={busy} onChange={event => {
+      {settings && <label className="account-toggle conversation-toggle"><input type="checkbox" role="switch" checked={settings.pushMuted} disabled={busy} onChange={event => {
         const muted = event.target.checked;
         void run(async () => {
           const next = await api<{ pushMuted: boolean }>(`${path}/settings`, {
@@ -137,27 +138,29 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
         }}><label>Group name<input value={title} onChange={event => setTitleEdit(event.target.value)} maxLength={120} required /></label>
           <button type="submit" className="quiet-button" disabled={busy || !title.trim() || title.trim() === conversation.title}>Save group name</button>
         </form>}
-        <section aria-label="Group members"><h3>Members</h3>
+        <section className="member-section" aria-label="Group members"><h3>Members</h3>
           {memberSnapshot?.version !== loadedVersion && !memberLoadFailed && <SkeletonList label="Loading group members…" />}
           {memberLoadFailed && <div className="notice-stack"><p role="alert" className="form-error">Couldn't load group members.</p>
             <button type="button" className="quiet-button" onClick={() => setRevision(value => value + 1)}>Retry members</button>
           </div>}
-          {members.map(member => <div className="workspace-row" key={member.user.id}>
+          {members.map(member => <div className="workspace-row member-row" key={member.user.id}>
             <Avatar name={member.user.displayName} size="sm" />
             <div className="workspace-row-copy"><strong>{member.user.displayName}{member.user.id === userId ? " · You" : ""}</strong><span>{member.role} · @{member.user.username}</span></div>
-            {member.user.id !== userId && member.role !== "owner" && (role === "owner" || role === "admin" && member.role === "member") && <div className="workspace-row-actions group-actions">
-              {role === "owner" && <button className="quiet-button" type="button" disabled={busy} onClick={() => void run(async () => {
+            {member.user.id !== userId && member.role !== "owner" && (role === "owner" || role === "admin" && member.role === "member") && <div className="group-actions member-actions">
+              <ContextActions label={`Manage ${member.user.displayName}`}>{close => <>
+              {role === "owner" && <button type="button" disabled={busy} onClick={() => { close(); void run(async () => {
                 await api(`${path}/members/${member.user.id}/role`, { method: "PATCH", body: JSON.stringify({ role: member.role === "admin" ? "member" : "admin" }) });
                 setRevision(value => value + 1);
-              }, "Couldn't update the member’s role.")}>{member.role === "admin" ? "Remove admin access" : "Make admin"}</button>}
-              <button className="quiet-button" type="button" disabled={busy} onClick={() => confirm(`Remove ${member.user.displayName} from the group?`, async () => {
+              }, "Couldn't update the member’s role."); }}>{member.role === "admin" ? "Remove admin access" : "Make admin"}</button>}
+              <button className="context-danger" type="button" disabled={busy} onClick={() => { close(); confirm(`Remove ${member.user.displayName} from the group?`, async () => {
                 await api(`${path}/members/${member.user.id}`, { method: "DELETE" });
                 setRevision(value => value + 1);
-              })}>Remove</button>
-              {role === "owner" && <button className="quiet-button" type="button" disabled={busy} onClick={() => confirm(`Transfer ownership to ${member.user.displayName}?`, async () => {
+              }); }}>Remove member</button>
+              {role === "owner" && <button type="button" disabled={busy} onClick={() => { close(); confirm(`Transfer ownership to ${member.user.displayName}?`, async () => {
                 await api(`${path}/transfer-ownership`, { method: "POST", body: JSON.stringify({ userId: member.user.id }) });
                 setRevision(value => value + 1);
-              })}>Transfer ownership</button>}
+              }); }}>Transfer ownership</button>}
+              </>}</ContextActions>
             </div>}
           </div>)}
         </section>
@@ -199,7 +202,7 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
       </>}
       <details className="shared-media" open={mediaOpen} onToggle={event => setMediaOpen(event.currentTarget.open)}>
         <summary>Shared media and files</summary>
-        {mediaOpen && <ConversationMedia messages={messages} loading={historyLoading} hasOlder={hasOlder} olderLoading={olderLoading} onLoadOlder={onLoadOlder} />}
+        {mediaOpen && <ConversationMedia messages={messages} loading={historyLoading} hasOlder={hasOlder} olderLoading={olderLoading} onLoadOlder={onLoadOlder} onOpen={onOpenMedia} />}
       </details>
       {!group && peer && <button className="danger-button" type="button" disabled={busy} onClick={() => confirm(`Block ${peer.displayName}?`, async () => {
         await api(`users/${peer.id}/block`, { method: "POST" });

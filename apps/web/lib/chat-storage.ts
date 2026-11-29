@@ -1,4 +1,5 @@
 import type { MessageAttempt } from "./message-outbox.ts";
+import type { AttachmentFingerprint } from "./media.ts";
 
 export type RecordStorage = Pick<Storage, "length" | "key" | "getItem" | "setItem" | "removeItem">;
 export const draftLifetime = 7 * 86_400_000;
@@ -10,6 +11,7 @@ type Stored = { at: number };
 export type QueuedSend = Omit<MessageAttempt, "file"> & Stored & {
   draftVersion?: string;
   fileName?: string;
+  fingerprint?: AttachmentFingerprint;
   status: "pending" | "sending" | "failed";
   attempts: number;
   retryAt: number | null;
@@ -103,14 +105,14 @@ export function createChatStore(storage: RecordStorage | null, userId: string, n
     return draft;
   }
 
-  function enqueue({ file, ...input }: MessageAttempt, draftVersion?: string) {
+  function enqueue({ file, ...input }: MessageAttempt, draftVersion?: string, fingerprint?: AttachmentFingerprint) {
     const entries = Object.values(snapshot().sends);
     const duplicate = draftVersion && entries.find(entry => entry.conversationId === input.conversationId && entry.draftVersion === draftVersion);
     if (duplicate) return duplicate;
     if (entries.length >= queueLimit) return null;
     if (file) files.set(input.clientMessageId, file);
     const entry: QueuedSend = {
-      ...input, fileName: file?.name, draftVersion, status: "pending", attempts: 0, retryAt: null,
+      ...input, fileName: file?.name, fingerprint, draftVersion, status: "pending", attempts: 0, retryAt: null,
       at: entries.reduce((latest, prior) => Math.max(latest, prior.at + 1), now()),
     };
     write(queueKey(input.clientMessageId), entry);
@@ -134,6 +136,11 @@ export function createChatStore(storage: RecordStorage | null, userId: string, n
     snapshot, writeDraft, enqueue, queued, confirm, remove,
     ownsKey: (key: string | null) => key === null || key.startsWith(prefix),
     attachment: (id: string) => files.get(id),
+    restoreAttachment(id: string, file: File) {
+      if (!queued(id)?.fingerprint) return false;
+      files.set(id, file);
+      return true;
+    },
     update(entry: QueuedSend) {
       if (queued(entry.clientMessageId)) write(queueKey(entry.clientMessageId), entry);
     },

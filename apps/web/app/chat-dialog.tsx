@@ -6,7 +6,7 @@ export function ChatDialog({ title, onClose, children, presentation = "modal" }:
   title: string;
   onClose: () => void;
   children: ReactNode;
-  presentation?: "modal" | "details";
+  presentation?: "modal" | "details" | "viewer" | "story";
 }) {
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -25,7 +25,7 @@ export function ChatDialog({ title, onClose, children, presentation = "modal" }:
     };
   }, []);
 
-  return <dialog ref={dialog} className={`chat-dialog${presentation === "details" ? " chat-dialog-details" : ""}`} aria-labelledby={titleId}
+  return <dialog ref={dialog} className={`chat-dialog${presentation === "modal" ? "" : ` chat-dialog-${presentation}`}`} aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="chat-dialog-header">
       <h2 id={titleId}>{title}</h2>

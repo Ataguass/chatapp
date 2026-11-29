@@ -3,7 +3,12 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { PublicStory, PublicUser, StoryPrivacy, StoryVisibility } from "@messaging/contracts";
 import { api } from "../lib/client-api";
+import { ApiError } from "../lib/http-error";
+import { formatMediaSize, mediaSelectionError, storyCaptionHeader } from "../lib/media";
+import { uploadMedia } from "../lib/upload-media";
 import { ChatDialog } from "./chat-dialog";
+import { UploadProgress, useFilePreview } from "./media-asset";
+import { StoryViewer } from "./story-viewer";
 import { Avatar, Icon, SkeletonList } from "./ui";
 
 type Feed = { stories: PublicStory[]; nextCursor: string | null };
@@ -32,7 +37,15 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
   const [retryPrivacy, setRetryPrivacy] = useState(0);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
+  const [viewProblem, setViewProblem] = useState(false);
+  const [returnToPost, setReturnToPost] = useState(false);
+  const [upload, setUpload] = useState<{ value: number | null } | null>(null);
   const storyKey = useRef<string | null>(null);
+  const publishing = useRef(false);
+  const opening = useRef(false);
+  const uploadController = useRef<AbortController | null>(null);
+  const preview = useFilePreview(file);
+  useEffect(() => () => uploadController.current?.abort(), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -44,11 +57,11 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
   }, [retryFeed]);
 
   useEffect(() => {
-    if (mode !== "privacy") return;
+    if (mode !== "privacy" && mode !== "new") return;
     const controller = new AbortController();
     const { signal } = controller;
     void api<StoryPrivacy>("stories/privacy", { signal }).then(value => { if (!signal.aborted) setPrivacy(value); })
-      .catch(() => { if (!signal.aborted) setError("Couldn't load story privacy."); });
+      .catch(() => { if (!signal.aborted && mode === "privacy") setError("Couldn't load story privacy."); });
     return () => controller.abort();
   }, [mode, retryPrivacy]);
 
@@ -73,29 +86,71 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
 
   async function publish(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!text.trim() && !file) return;
-    await run(async () => {
+    if (busy || publishing.current || !text.trim() && !file) return;
+    const caption = file ? storyCaptionHeader(text) : text.trim();
+    if (caption === null) { setError("Media captions can contain one line of basic Latin text. Text stories support Unicode and multiple lines."); return; }
+    publishing.current = true;
+    setBusy(true); setError(""); setFeedback("");
+    const controller = new AbortController();
+    uploadController.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(file ? 120_000 : 20_000)]);
+    try {
       const clientId = storyKey.current ??= crypto.randomUUID();
+      const headers = new Headers({ "X-Chatapp-Message-Account": userId });
+      if (file) {
+        headers.set("Content-Type", file.type);
+        headers.set("X-File-Name", encodeURIComponent(file.name));
+        headers.set("X-Client-Message-Id", clientId);
+        if (caption) headers.set("X-Message-Text", caption);
+        setUpload({ value: null });
+      }
       const story = file
-        ? await api<PublicStory>("stories/media", { method: "POST", headers: {
-          "Content-Type": file.type, "X-File-Name": encodeURIComponent(file.name), "X-Client-Message-Id": clientId,
-        }, body: file })
-        : await api<PublicStory>("stories", { method: "POST", body: JSON.stringify({ clientId, text }) });
+        ? await uploadMedia<PublicStory>("stories/media", file, headers, signal, value => setUpload({ value }))
+        : await api<PublicStory>("stories", { method: "POST", headers, signal, body: JSON.stringify({ clientId, text: caption }) });
       setFeed(current => ({ ...current, stories: [story, ...current.stories.filter(item => item.id !== story.id)] }));
       setMode("feed"); setText(""); setFile(null); storyKey.current = null;
       setFeedback("Story posted.");
-    }, "Couldn't post the story. Check the file type or size.");
+    } catch (caught) {
+      setError(controller.signal.aborted ? "Upload cancelled. The file is still selected." :
+        caught instanceof ApiError && caught.message === "media_quota_exceeded" ? "This account has reached its media storage limit." :
+        caught instanceof ApiError && caught.status === 413 ? "The file exceeds the server upload limit." :
+        "Couldn't post the story. Check the file type or try again.");
+    } finally {
+      publishing.current = false;
+      uploadController.current = null;
+      setUpload(null); setBusy(false);
+    }
+  }
+
+  function unavailable(id: string) {
+    setSelected(current => current?.id === id ? null : current);
+    setFeed(current => ({ ...current, stories: current.stories.filter(item => item.id !== id) }));
+    setError("This story has expired or is no longer available.");
   }
 
   function open(story: PublicStory) {
-    void run(async () => {
-      const fresh = await api<PublicStory>(`stories/${story.id}`);
-      if (fresh.author.id !== userId) {
-        await api(`stories/${story.id}/views`, { method: "POST" });
-        setFeed(current => ({ ...current, stories: current.stories.map(item => item.id === story.id ? { ...item, viewed: true } : item) }));
-      }
-      setSelected(fresh); setViewers(null); setViewerCursor(null); setConfirmDelete(false);
-    }, "This story is no longer available.");
+    if (busy || opening.current) return;
+    opening.current = true;
+    setBusy(true); setError(""); setFeedback(""); setViewProblem(false);
+    void (async () => {
+      try {
+        const fresh = await api<PublicStory>(`stories/${story.id}`);
+        if (fresh.author.id !== userId && !fresh.viewed) {
+          try {
+            await api(`stories/${story.id}/views`, { method: "POST" });
+            setFeed(current => ({ ...current, stories: current.stories.map(item => item.id === story.id ? { ...item, viewed: true } : item) }));
+          } catch (caught) {
+            if (caught instanceof ApiError && [401, 403, 404, 410].includes(caught.status)) throw caught;
+            setViewProblem(true);
+          }
+        }
+        setSelected(fresh); setViewers(null); setViewerCursor(null); setConfirmDelete(false);
+        requestAnimationFrame(() => (document.querySelector(".story-view-top button") as HTMLButtonElement | null)?.focus());
+      } catch (caught) {
+        if (caught instanceof ApiError && [401, 403, 404, 410].includes(caught.status)) unavailable(story.id);
+        else setError("Couldn't open this story. Try again.");
+      } finally { opening.current = false; setBusy(false); }
+    })();
   }
 
   function loadViewers() {
@@ -107,11 +162,12 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
     }, "Couldn't load viewers.");
   }
 
-  return <ChatDialog title="Stories" onClose={() => { if (!busy) onClose(); }}>
+  const index = selected ? feed.stories.findIndex(story => story.id === selected.id) : -1;
+  return <ChatDialog title="Stories" presentation={selected ? "story" : "modal"} onClose={() => { if (!busy) onClose(); }}>
     <div className="dialog-content-stack" aria-busy={busy || loading}>
       {!selected && <div className="account-tabs" aria-label="Story sections">
         {(["feed", "new", "privacy"] as const).map(value => <button key={value} type="button" aria-pressed={mode === value} disabled={busy} onClick={() => {
-          setMode(value); setError(""); setFeedback("");
+          setMode(value); setError(""); setFeedback(""); setReturnToPost(false);
         }}>{value === "feed" ? "Feed" : value === "new" ? "New story" : "Audience"}</button>)}
       </div>}
       {mode === "feed" && !selected && <>
@@ -122,8 +178,8 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
             setFeedFailed(false); setLoading(true); setRetryFeed(value => value + 1);
           }}>Retry stories</button>
         </div>}
-        {feed.stories.map(story => <button className="workspace-row story-row" type="button" disabled={busy} key={story.id} onClick={() => open(story)}>
-          <Avatar name={story.author.displayName} /><span className="workspace-row-copy"><strong>{story.author.id === userId ? "Your story" : story.author.displayName}</strong>
+        {feed.stories.map(story => <button className={`workspace-row story-row${!story.viewed && story.author.id !== userId ? " story-unread" : ""}`} id={`story-${story.id}`} type="button" disabled={busy} key={story.id} onClick={() => open(story)}>
+          <span className="story-avatar"><Avatar name={story.author.displayName} src={story.author.avatarUrl} /></span><span className="workspace-row-copy"><strong>{story.author.id === userId ? "Your story" : story.author.displayName}</strong>
             <span>{story.type === "text" ? story.text : story.type === "image" ? "Photo" : "Video"}</span></span>
           <span>{story.viewed ? "Viewed" : story.author.id === userId ? "" : "New"}</span>
         </button>)}
@@ -133,23 +189,20 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
         }, "Couldn't load more stories.")}>More stories</button>}
       </>}
       {selected && <>
-        <button type="button" className="quiet-button" disabled={busy} onClick={() => { setSelected(null); setError(""); }}><Icon name="back" size={16} /> Back to stories</button>
-        <div className="story-viewer-card">
-          <progress className="story-lifetime" aria-label="Time remaining when this story opened" max={86_400_000}
-            value={Math.max(0, Math.min(86_400_000, Date.parse(selected.expiresAt) - Date.now()))} />
-          <div className="profile-summary"><Avatar name={selected.author.displayName} src={selected.author.avatarUrl} /><div><h3>{selected.author.displayName}</h3><p>Expires {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(selected.expiresAt))}</p></div></div>
-          {selected.text && <p className="story-text">{selected.text}</p>}
-          {selected.media && (selected.type === "image"
-            ? <img className="story-media" src={`/api/backend${selected.media.downloadPath.replace(/^\/v1/, "")}`} alt={`Photo story from ${selected.author.displayName}`} />
-            : <video className="story-media" src={`/api/backend${selected.media.downloadPath.replace(/^\/v1/, "")}`} controls playsInline />)}
-        </div>
+        <StoryViewer key={selected.id} story={selected} index={index} count={feed.stories.length} busy={busy} interacting={!!viewers || confirmDelete}
+          onBack={() => { const id = selected.id; setSelected(null); setError(""); requestAnimationFrame(() => document.getElementById(`story-${id}`)?.focus()); }}
+          onStep={direction => { const item = feed.stories[index + direction]; if (item) open(item); }}
+          onExpired={() => unavailable(selected.id)} />
+        {viewProblem && <div className="notice-stack"><p className="field-hint" role="status">Couldn’t record this view yet.</p>
+          <button className="quiet-button" type="button" disabled={busy} onClick={() => open(selected)}>Retry view confirmation</button></div>}
         {selected.author.id === userId && <>
           <div className="dialog-actions">
             <button type="button" className="quiet-button" disabled={busy || !!viewers && !viewerCursor} onClick={loadViewers}>{viewerCursor ? "More viewers" : "Viewers"}</button>
             <button type="button" className="danger-button" disabled={busy} onClick={() => setConfirmDelete(true)}>Delete story</button>
           </div>
           {viewers && <section aria-label="Story viewers">{viewers.length ? viewers.map(viewer => <div className="workspace-row" key={viewer.user.id}>
-            <Avatar name={viewer.user.displayName} size="sm" /><strong>{viewer.user.displayName}</strong>
+            <Avatar name={viewer.user.displayName} src={viewer.user.avatarUrl} size="sm" /><span className="workspace-row-copy">
+              <strong>{viewer.user.displayName}</strong><time dateTime={viewer.viewedAt}>{new Date(viewer.viewedAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}</time></span>
           </div>) : <p>No views yet.</p>}</section>}
           {confirmDelete && <div className="account-confirm"><p>Remove this story from the feed?</p><div className="dialog-actions">
             <button type="button" className="quiet-button" disabled={busy} onClick={() => setConfirmDelete(false)}>Cancel</button>
@@ -160,12 +213,28 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
             }, "Couldn't delete this story.")}>Remove story</button></div></div>}
         </>}
       </>}
-      {mode === "new" && <form className="account-form" onSubmit={publish}>
-        <label>Story text<textarea value={text} onChange={event => { setText(event.target.value); storyKey.current = null; }} rows={4} maxLength={1000} disabled={!!file || busy} /></label>
+      {mode === "new" && <form className="account-form story-compose" onSubmit={publish}>
+        <label>{file ? "Caption (optional)" : "Story text"}<textarea value={text} onChange={event => { setText(event.target.value); storyKey.current = null; setError(""); }} rows={3} maxLength={1000} disabled={busy} /></label>
         <label>Optional photo or video<input type="file" accept="image/jpeg,image/png,image/webp,video/mp4" disabled={busy} onChange={event => {
-          setFile(event.target.files?.[0] ?? null); storyKey.current = null;
+          const chosen = event.target.files?.[0];
+          event.currentTarget.value = "";
+          if (!chosen) return;
+          const problem = mediaSelectionError(chosen, "story");
+          setError(problem ?? "");
+          if (!problem) { setFile(chosen); storyKey.current = null; }
         }} /></label>
+        {file && <div className="story-composer-preview" aria-label="Story media preview">
+          {preview && (file.type.startsWith("image/") ? <img src={preview} alt="Selected story photo" /> :
+            <video src={preview} controls preload="metadata" playsInline aria-label="Selected story video" />)}
+          <div><span>{file.name} · {formatMediaSize(file.size)}</span>
+            <button className="icon-button" type="button" aria-label="Remove story attachment" disabled={busy} onClick={() => { setFile(null); storyKey.current = null; setError(""); }}><Icon name="close" size={18} /></button></div>
+        </div>}
+        <button className="quiet-button story-audience-shortcut" type="button" disabled={busy} onClick={() => { setReturnToPost(true); setMode("privacy"); setError(""); }}>
+          <Icon name="shield" size={17} />{privacy ? audiences.find(item => item.value === privacy.visibility)?.label : "Story audience"}
+        </button>
         <p className="dialog-description">Stories expire after 24 hours.</p>
+        {upload && <div className="story-upload"><UploadProgress value={upload.value} />
+          <button className="quiet-button" type="button" onClick={() => uploadController.current?.abort()}>Cancel upload</button></div>}
         <button className="primary-button" disabled={busy || (!text.trim() && !file)}>{busy ? "Posting…" : "Post story"}</button>
       </form>}
       {mode === "privacy" && (privacy ? <form className="account-form" onSubmit={event => {
@@ -173,6 +242,7 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
         void run(async () => {
           const policy = await api<StoryPrivacy>("stories/privacy", { method: "PATCH", body: JSON.stringify(privacy) });
           setPrivacy(policy); setFeedback("Story audience saved.");
+          if (returnToPost) { setReturnToPost(false); setMode("new"); }
         }, "Couldn't save the story audience.");
       }}><label>Who can see your stories<select value={privacy.visibility} onChange={event => setPrivacy({
         visibility: event.target.value as StoryVisibility, userIds: [],

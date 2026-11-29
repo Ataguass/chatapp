@@ -3,6 +3,8 @@ import { themeBootstrap } from "../lib/theme";
 import "./globals.css";
 import "./styles/tokens.css";
 import "./styles/forest.css";
+import "./styles/refinement.css";
+import "./styles/media-stories.css";
 
 export const metadata: Metadata = {
   title: "Chatapp — Private messages, made simple",

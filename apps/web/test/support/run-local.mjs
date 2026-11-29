@@ -9,9 +9,11 @@ const files = {
   browser: ["test/browser/workspace.test.mjs", "test/browser/phase-four.test.mjs"],
   design: "test/browser/design.test.mjs",
   phase4: "test/browser/phase-four.test.mjs",
+  media: "test/browser/phase-five.test.mjs",
 };
+// Run the media suite separately. Together the suites exceed RC3's local signup budget.
 const suites = process.argv.length > 2 ? process.argv.slice(2) : ["integration", "browser", "design"];
-if (suites.some(name => !Object.hasOwn(files, name))) throw new Error("Expected integration, browser, design or phase4");
+if (suites.some(name => !Object.hasOwn(files, name))) throw new Error("Expected integration, browser, design, phase4 or media");
 const backend = process.env.RC3_API_URL ?? "http://127.0.0.1:14480";
 const port = Number(process.env.WEB_TEST_PORT ?? 14302);
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error("WEB_TEST_PORT must be a loopback test port");

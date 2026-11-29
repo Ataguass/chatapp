@@ -2,16 +2,16 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { io, type Socket } from "socket.io-client";
+import dynamic from "next/dynamic";
 import type { ConversationPage, ConversationReadCursorEvent, ConversationSummary, MessageDeletedEvent, MessagePage, MessageReactionEvent, PublicMessage, PublicUser } from "@messaging/contracts";
 import { ChatDialog } from "./chat-dialog";
 import { ChatSettings, type ProfileFields } from "./chat-settings";
 import { CallHistory } from "./call-history";
 import { ConversationDetails, InvitationDialog } from "./conversation-details";
-import { StoriesDialog } from "./stories";
 import { CallPanel, useDirectCall } from "./direct-call";
 import { mergeMessages } from "../lib/message-history";
 import { api } from "../lib/client-api";
-import { Avatar, Icon, SkeletonList } from "./ui";
+import { Avatar, ContextActions, Icon, SkeletonList } from "./ui";
 import { ThemePicker } from "./appearance";
 import { timeLabel, TimelineMessages } from "./message-row";
 import { AuthScreen } from "./auth-screen";
@@ -25,9 +25,13 @@ import { useChatQueue } from "../lib/use-chat-queue";
 import { applyReaction, comparePosition } from "../lib/conversation-signals";
 import { useConversationSignals } from "../lib/use-conversation-signals";
 import { syncTimeline } from "../lib/timeline-sync";
+import { formatMediaSize, mediaSelectionError } from "../lib/media";
+import { UploadProgress, useFilePreview } from "./media-asset";
 
 const noMessages: PublicMessage[] = [];
-const supportedAttachmentTypes = new Set(["image/jpeg", "image/png", "image/webp", "video/mp4", "audio/mpeg", "audio/wav", "application/pdf"]);
+const acceptedAttachments = "image/jpeg,image/png,image/webp,video/mp4,audio/mpeg,audio/wav,application/pdf";
+const StoriesDialog = dynamic(() => import("./stories").then(module => module.StoriesDialog), { ssr: false });
+const MediaViewer = dynamic(() => import("./media-viewer").then(module => module.MediaViewer), { ssr: false });
 const commonReactions = [["👍", "Thumbs up"], ["❤️", "Heart"], ["😂", "Laugh"], ["🎉", "Celebrate"]] as const;
 type ModalMode = "chat" | "group" | null;
 type Workspace = "chats" | "calls" | "settings";
@@ -109,12 +113,16 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const [editDraft, setEditDraft] = useState("");
   const [actionError, setActionError] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [mediaSelection, setMediaSelection] = useState<string | null>(null);
   const [storiesOpen, setStoriesOpen] = useState(false);
   const [invitation, setInvitation] = useState<string | null>(null);
   const [olderCursors, setOlderCursors] = useState<Record<string, string | null>>({});
   const [olderLoading, setOlderLoading] = useState(false);
   const [awayFromTail, setAwayFromTail] = useState(false);
   const [chosenFiles, setChosenFiles] = useState<Record<string, File>>({});
+  const [attachmentError, setAttachmentError] = useState("");
+  const [preparingFile, setPreparingFile] = useState<string | null>(null);
+  const queueing = useRef(new Set<string>());
   const socketRef = useRef<Socket | null>(null);
   const syncCursors = useRef(new Map<string, string>());
   const hiddenMessages = useRef(new Map<string, Set<string>>());
@@ -127,6 +135,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const knownConversations = useRef(new Set<string>());
   const selectedRef = useRef(selectedId);
   const fileRef = useRef<HTMLInputElement>(null);
+  const recoveryRef = useRef<HTMLInputElement>(null);
+  const recoveryId = useRef<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollAnchor = useRef<{ id: string; height: number; top: number } | null>(null);
@@ -167,7 +177,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     });
     if (selectedRef.current === id) {
       setConnectionVersion(version => version + 1);
-      setDetailsOpen(false); setMessageAction(null); setReplyTarget(null); setEditTarget(null);
+      setDetailsOpen(false); setMediaSelection(null); setMessageAction(null); setReplyTarget(null); setEditTarget(null);
       setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setForwardTargets([]);
     }
   }, [invalidateQueue]);
@@ -550,7 +560,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
 
   useEffect(() => {
     setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setMessageAction(null);
-    setReplyTarget(null); setForwardTargets([]); setEditTarget(null); setDetailsOpen(false);
+    setReplyTarget(null); setForwardTargets([]); setEditTarget(null); setDetailsOpen(false); setMediaSelection(null); setAttachmentError("");
     followTail.current = true;
     setAwayFromTail(false);
   }, [selectedId, userId]);
@@ -627,28 +637,30 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
 
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedId || working) return;
+    if (!selectedId || working || queueing.current.has(selectedId)) return;
     const file = chosenFiles[selectedId];
-    if (file && !supportedAttachmentTypes.has(file.type)) {
-      setNotice("That file type isn't supported yet.");
-      return;
-    }
     if (!file && (!draftRecord || !draft.trim())) return;
+    queueing.current.add(selectedId);
+    if (file) setPreparingFile(selectedId);
     try {
       const added = await queue.enqueue(createMessageAttempt({
         conversationId: selectedId, content: file ? "" : draft.trim(), file, replyToMessageId: replyTarget?.id,
       }), file ? undefined : draftRecord?.version);
       if (!added) { setNotice("The send queue is full. Retry or discard a queued message."); return; }
-      if (file) removeChosenFile(selectedId);
+      if (file) removeChosenFile(selectedId, file);
       signals.stopTyping();
       setReplyTarget(null);
     } catch {
       if (scope.current) setNotice("Couldn't queue this send. Your draft is still available.");
+    } finally {
+      queueing.current.delete(selectedId);
+      if (file) setPreparingFile(current => current === selectedId ? null : current);
     }
   }
 
-  function removeChosenFile(conversationId: string) {
+  function removeChosenFile(conversationId: string, expected?: File) {
     setChosenFiles(current => {
+      if (expected && current[conversationId] !== expected) return current;
       const next = { ...current };
       delete next[conversationId];
       return next;
@@ -719,6 +731,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   }
 
   function chooseReply(message: PublicMessage) {
+    setEditTarget(null); setActionError("");
     setReplyTarget(message); setMessageAction(null); setSelecting(false); setSelectedMessages([]);
     requestAnimationFrame(() => composerRef.current?.focus());
   }
@@ -788,10 +801,14 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const typingMembers = selected?.participants.filter(person => signals.typing.includes(person.id)) ?? [];
   const draftQueued = !!draftRecord && pendingMessages.some(entry => entry.draftVersion === draftRecord.version);
   const attachmentDraft = selectedId ? chosenFiles[selectedId] : undefined;
+  const filePreview = useFilePreview(attachmentDraft);
+  const viewerAttachments = useMemo(() => mediaSelection ? messages.flatMap(message =>
+    !message.deletedAt && message.attachment && (message.attachment.category === "image" || message.attachment.category === "video")
+      ? [message.attachment] : []).reverse() : [], [mediaSelection, messages]);
   const connectionText = connectionLabel[connectionState];
   const canRetryConnection = connectionState === "offline" || connectionState === "unavailable";
 
-  return <main className={`messenger workspace-${workspace}${mobileChatOpen ? " mobile-chat-open" : ""}${compact ? " compact-messages" : ""}`}>
+  return <main className={`messenger workspace-${workspace}${selected && workspace === "chats" ? " workspace-has-chat" : ""}${mobileChatOpen ? " mobile-chat-open" : ""}${compact ? " compact-messages" : ""}`}>
     <a className="skip-link" href="#main-content" onClick={event => {
       event.preventDefault();
       if (workspace === "chats" && !mobileChatOpen && window.matchMedia("(max-width: 760px)").matches) {
@@ -801,11 +818,11 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     <div className="workspace-rail">
       <a className="rail-brand brand-mark" href="#chats" aria-label="Chatapp"><Icon name="message" size={20} /></a>
       <nav className="workspace-nav" aria-label="Chatapp">
-        {navigation.map(item => <a className="workspace-nav-link" key={item.view} href={`#${item.view}`}
+        {navigation.map(item => <a className="workspace-nav-link" key={item.view} href={`#${item.view}`} title={item.label}
           aria-current={workspace === item.view ? "page" : undefined} onClick={event => {
             event.preventDefault(); navigate(item.view);
           }}><Icon name={item.icon} size={21} /><span>{item.label}</span></a>)}
-        <button className="workspace-nav-link" type="button" aria-haspopup="dialog" onClick={() => setStoriesOpen(true)}>
+        <button className="workspace-nav-link" type="button" title="Stories" aria-haspopup="dialog" onClick={() => setStoriesOpen(true)}>
           <Icon name="story" size={21} /><span>Stories</span>
         </button>
       </nav>
@@ -849,9 +866,9 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         {inboxState === "failed" && <div className="empty-list" role="status"><strong>Conversations couldn't load.</strong><button type="button" className="text-button" onClick={() => retryInbox.current()}>Retry conversations</button></div>}
         {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name={filter === "groups" ? "users" : "search"} size={22} /></span><strong>{sidebarQuery ? "No matches" : filter === "groups" ? "No groups yet" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : filter === "groups" ? "Create a group or join with an invite." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal(filter === "groups" ? "group" : "chat")}>{filter === "groups" ? "Create a group" : "Find someone"}</button>}</div>}
       </div>
-      <div className="sidebar-bottom"><div role="status" className={`connection-indicator ${socketOnline && !sessionUnavailable ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : connectionText}</div>
-        {sessionUnavailable ? <button type="button" className="text-button" onClick={checkSession}>Retry session</button>
-          : canRetryConnection ? <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>
+      <div className="sidebar-bottom"><div role="status" className={`sidebar-state connection-indicator ${socketOnline && !sessionUnavailable ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : connectionText}</div>
+        {sessionUnavailable ? <button type="button" className="sidebar-state text-button" onClick={checkSession}>Retry session</button>
+          : canRetryConnection ? <button type="button" className="sidebar-state text-button" onClick={() => retryConnection.current()}>Retry connection</button>
           : <span className="sidebar-user">Signed in as <strong>{user.displayName}</strong></span>}</div>
     </aside>}
 
@@ -911,25 +928,33 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           {!messages.length && !pendingMessages.length && historyState === "ready" && <div className="chat-date"><span>No messages yet</span></div>}
           {(messages.length > 0 || pendingMessages.length > 0) && <div className="message-spacer" aria-hidden="true" />}
           <TimelineMessages messages={messages} conversation={selected} userId={user.id} checkedIds={selectedMessages}
-            selecting={selecting} working={working} reads={signals.reads} deliveries={signals.deliveries} onToggle={toggleMessage} onActions={setMessageAction} />
+            selecting={selecting} working={working} reads={signals.reads} deliveries={signals.deliveries} onToggle={toggleMessage} onActions={setMessageAction} onOpenMedia={setMediaSelection} />
           {pendingMessages.map(entry => {
             const missing = !!entry.fileName && !queue.attachment(entry.clientMessageId);
             const sending = entry.status === "sending" && !missing;
             const failed = entry.status === "failed" || missing;
-            return <article className="message-line mine" key={entry.clientMessageId}>
+            const upload = queue.upload?.id === entry.clientMessageId ? queue.upload : null;
+            return <article className="message-line mine pending-line" key={entry.clientMessageId}>
             <div className="message-stack"><div className="message-bubble">
               <p>{entry.fileName ?? entry.content}</p>
               <span className={`message-time${failed ? " failed" : ""}`} role="status">
                 {missing ? "Attachment unavailable in this tab" : entry.blocked ? "Conversation unavailable" :
+                  entry.error === "upload_cancelled" ? "Upload cancelled" :
                   entry.status === "failed" ? entry.fileName ? "Attachment send failed" : "Send failed" :
                     sending ? entry.fileName ? "Sending attachment…" : "Sending…" : "Queued"}
               </span>
-              {missing && <small>Choose the file again to send a new attachment.</small>}
+              {missing && <small>{entry.fingerprint ? "Reselect the original file to retry." : "Choose the file again to send a new attachment."}</small>}
+              {upload && <UploadProgress value={upload.percentage} />}
               {entry.permanent && !entry.blocked && entry.error && <small>{authError(entry.error)}</small>}
             </div>
-            {!sending && !closedChat && <div className="outbox-actions">
-              {(entry.status === "failed" || entry.error) && !missing && !entry.permanent && <button type="button" className="quiet-button" onClick={() => queue.retry(entry.clientMessageId)}>Retry send</button>}
-              <button type="button" className="quiet-button" onClick={() => queue.discard(entry.clientMessageId)}>{failed ? "Dismiss failed send" : "Cancel queued send"}</button>
+            {(!sending || upload) && !closedChat && <div className="outbox-actions">
+              {upload && <button type="button" className="icon-button" title="Cancel upload" onClick={() => queue.cancelUpload(entry.clientMessageId)}><Icon name="close" size={17} /><span className="visually-hidden">Cancel upload</span></button>}
+              {missing && entry.fingerprint && !entry.blocked && <button type="button" className="icon-button" title="Reselect attachment" onClick={() => {
+                recoveryId.current = entry.clientMessageId;
+                recoveryRef.current?.click();
+              }}><Icon name="paperclip" size={17} /><span className="visually-hidden">Reselect attachment</span></button>}
+              {(entry.status === "failed" || entry.error) && !missing && !entry.permanent && <button type="button" className="icon-button" title="Retry send" onClick={() => queue.retry(entry.clientMessageId)}><Icon name="retry" size={17} /><span className="visually-hidden">Retry send</span></button>}
+              {!sending && <button type="button" className="icon-button" title={failed ? "Dismiss failed send" : "Cancel queued send"} onClick={() => queue.discard(entry.clientMessageId)}><Icon name="close" size={17} /><span className="visually-hidden">{failed ? "Dismiss failed send" : "Cancel queued send"}</span></button>}
             </div>}</div>
           </article>; })}
           <div ref={bottomRef} />
@@ -939,30 +964,66 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           bottomRef.current?.scrollIntoView({ block: "end", behavior: "instant" });
           scrollRef.current?.focus({ preventScroll: true });
         }}><Icon name="down" size={16} /> Latest messages</button>}</div>
-        {closedChat ? <p className="chat-closed">This chat is read-only.</p> : <form className="composer" onSubmit={sendMessage}>
+        {closedChat ? <p className="chat-closed">This chat is read-only.</p> : <form className="composer" onSubmit={editTarget ? saveEditedMessage : sendMessage}>
           {queue.volatile && <div className="composer-storage" role="status">Browser storage is unavailable. Drafts and queued sends may be lost when this tab closes.</div>}
-          {replyTarget && <div className="composer-reply"><div><strong>Replying to {replyTarget.senderId === user.id ? "yourself" : selected.participants.find(person => person.id === replyTarget.senderId)?.displayName ?? "a message"}</strong><span>{replyTarget.content || replyTarget.attachment?.fileName || "Message"}</span></div>
+          {attachmentError && <p className="form-error" role="alert">{attachmentError}</p>}
+          {editTarget && <div className="composer-reply"><div><strong>Editing message</strong><span>{editTarget.content}</span></div>
+            <button className="icon-button" type="button" aria-label="Cancel edit" disabled={working} onClick={() => { setEditTarget(null); setActionError(""); }}><Icon name="close" size={17} /></button></div>}
+          {editTarget && actionError && <p className="form-error" role="alert">{actionError}</p>}
+          {!editTarget && replyTarget && <div className="composer-reply"><div><strong>Replying to {replyTarget.senderId === user.id ? "yourself" : selected.participants.find(person => person.id === replyTarget.senderId)?.displayName ?? "a message"}</strong><span>{replyTarget.content || replyTarget.attachment?.fileName || "Message"}</span></div>
             <button className="icon-button" type="button" aria-label="Cancel reply" onClick={() => setReplyTarget(null)}><Icon name="close" size={17} /></button></div>}
-          {attachmentDraft && <div className="composer-attachment" role="group" aria-label="Attachment preview"><Icon name="paperclip" size={16} />
-            <strong>{attachmentDraft.name}</strong><button className="icon-button" type="button" aria-label="Remove attachment" onClick={() => {
+          {!editTarget && attachmentDraft && <div className="composer-attachment" role="group" aria-label="Attachment preview">
+            {filePreview && attachmentDraft.type.startsWith("image/") ? <img className="composer-preview" src={filePreview} alt="" />
+              : filePreview ? <video className="composer-preview" src={filePreview} aria-label="Attached video preview" preload="metadata" muted playsInline />
+                : <span className="attachment-icon"><Icon name="paperclip" size={17} /></span>}
+            <div className="composer-file-info"><strong>{attachmentDraft.name}</strong><small>{formatMediaSize(attachmentDraft.size)}{preparingFile === selected.id ? " · Preparing…" : ""}</small></div>
+            <button className="icon-button" type="button" aria-label="Remove attachment" disabled={preparingFile === selected.id} onClick={() => {
               removeChosenFile(selected.id);
               composerRef.current?.focus();
             }}><Icon name="close" size={17} /></button>
           </div>}
-          <input ref={fileRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" accept="image/jpeg,image/png,image/webp,video/mp4,audio/mpeg,audio/wav,application/pdf" onChange={event => {
+          <input ref={fileRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" accept={acceptedAttachments} onChange={event => {
             const file = event.currentTarget.files?.[0];
-            if (file) setChosenFiles(current => ({ ...current, [selected.id]: file }));
             event.currentTarget.value = "";
+            if (!file) return;
+            const problem = mediaSelectionError(file, "message");
+            setAttachmentError(problem ?? "");
+            if (!problem) setChosenFiles(current => ({ ...current, [selected.id]: file }));
+          }} />
+          <input ref={recoveryRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" accept={acceptedAttachments} onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            const id = recoveryId.current;
+            recoveryId.current = null;
+            event.currentTarget.value = "";
+            if (file && id) void queue.reselect(id, file).then(valid =>
+              setNotice(valid ? "Original attachment restored. Retry when ready." : "That file does not match the original attachment."),
+            () => setNotice("Couldn't restore that attachment."));
           }} />
           <div className="composer-controls">
-            <button className="icon-button attach-button" type="button" aria-label="Attach a file" title="Attach a file" disabled={working} onClick={() => fileRef.current?.click()}><Icon name="paperclip" /></button>
-            <textarea ref={composerRef} value={draft} onChange={event => {
-              queue.writeDraft(selected.id, event.target.value);
-              signals.sendTyping(event.target.value);
+            <button className="icon-button attach-button" type="button" aria-label="Attach a file" title="Attach a file" disabled={working || !!editTarget || preparingFile === selected.id} onClick={() => fileRef.current?.click()}><Icon name="paperclip" /></button>
+            <textarea ref={composerRef} value={editTarget ? editDraft : draft} onChange={event => {
+              if (editTarget) setEditDraft(event.target.value);
+              else { queue.writeDraft(selected.id, event.target.value); signals.sendTyping(event.target.value); }
             }} onBlur={signals.stopTyping} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
-            <button className="send-button" type="submit" aria-label={attachmentDraft ? "Send attachment" : "Send message"} title={attachmentDraft ? "Send attachment" : "Send message"} disabled={(!attachmentDraft && (!draft.trim() || draftQueued)) || working}><Icon name="send" size={18} /></button>
+            <ContextActions label="Add emoji" icon="smile" className="composer-emoji">{close => commonReactions.map(([emoji, label]) =>
+              <button type="button" aria-label={`Insert ${label.toLowerCase()} emoji`} key={emoji} onClick={() => {
+                const field = composerRef.current;
+                const value = editTarget ? editDraft : draft;
+                const start = field?.selectionStart ?? value.length;
+                const end = field?.selectionEnd ?? start;
+                const next = value.slice(0, start) + emoji + value.slice(end);
+                if (next.length <= 4000) {
+                  if (editTarget) setEditDraft(next);
+                  else queue.writeDraft(selected.id, next);
+                }
+                close();
+                requestAnimationFrame(() => { field?.focus(); field?.setSelectionRange(start + emoji.length, start + emoji.length); });
+              }}>{emoji}</button>)}</ContextActions>
+            <button className="send-button" type="submit" aria-label={editTarget ? "Save edit" : attachmentDraft ? "Send attachment" : "Send message"} title={editTarget ? "Save edit" : attachmentDraft ? "Send attachment" : "Send message"}
+              disabled={(editTarget ? !editDraft.trim() : !attachmentDraft && (!draft.trim() || draftQueued)) || working || preparingFile === selected.id}><Icon name={editTarget ? "check" : "send"} size={18} /></button>
           </div>
-          <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>
+          {draftQueued && !editTarget && !attachmentDraft ? <span className="composer-queued" role="status">This draft is in the outbox.</span>
+            : <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>}
         </form>}
       </> : <div className="welcome-panel">
         <div className="welcome-art"><span className="welcome-center"><Icon name="message" size={32} /></span></div>
@@ -975,10 +1036,13 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     {detailsOpen && selected && <ConversationDetails conversation={selected} userId={user.id} onClose={() => setDetailsOpen(false)}
       membershipVersion={`${membershipVersions[selected.id] ?? 0}:${connectionVersion}`} messages={messages}
       hasOlder={!!olderCursors[selected.id]} olderLoading={olderLoading} onLoadOlder={loadOlder} historyLoading={historyLoading}
+      onOpenMedia={setMediaSelection}
       onUpdated={addConversation} onLeft={() => {
         invalidate(selected.id); knownConversations.current.delete(selected.id);
         setDetailsOpen(false); setConversations(current => current.filter(item => item.id !== selected.id)); setSelectedId(null); navigate("chats");
       }} />}
+    {mediaSelection && selected && !closedChat && <MediaViewer attachments={viewerAttachments} selectedId={mediaSelection}
+      onSelect={setMediaSelection} onClose={() => setMediaSelection(null)} />}
     {storiesOpen && <StoriesDialog userId={user.id} onClose={() => setStoriesOpen(false)} />}
     {invitation !== null && <InvitationDialog initialToken={invitation} onClose={() => { setInvitation(null); navigate("chats"); }}
       onJoined={chat => { addConversation(chat); setInvitation(null); selectConversation(chat.id); }} />}
@@ -1003,7 +1067,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         {!closedChat && <button className="quiet-button" type="button" onClick={() => chooseReply(messageAction)}><Icon name="reply" size={17} /> Reply</button>}
         <button className="quiet-button" type="button" onClick={() => openForward([messageAction])}><Icon name="forward" size={17} /> Forward</button>
         {messageAction.senderId === user.id && !!messageAction.content && <button className="quiet-button" type="button" onClick={() => {
-          setEditDraft(messageAction.content); setEditTarget(messageAction); setActionError(""); setMessageAction(null);
+          setEditDraft(messageAction.content); setEditTarget(messageAction); setActionError(""); setMessageAction(null); setReplyTarget(null);
+          requestAnimationFrame(() => composerRef.current?.focus());
         }}><Icon name="edit" size={17} /> Edit</button>}
         <button className="danger-button" type="button" onClick={() => { setActionError(""); setDeleteTargets([messageAction]); setMessageAction(null); }}><Icon name="trash" size={17} /> Delete</button>
       </div>
@@ -1015,13 +1080,6 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         </select></label>
         {forwardError && <p className="form-error" role="alert">{forwardError}</p>}
         <button className="primary-button" disabled={!forwardDestination || working}>{working ? "Forwarding…" : "Forward"}</button>
-      </form>
-    </ChatDialog>}
-    {editTarget && <ChatDialog title="Edit message" onClose={() => { if (!working) setEditTarget(null); }}>
-      <form className="account-form" aria-busy={working} onSubmit={saveEditedMessage}>
-        <label>Message<textarea autoFocus rows={4} value={editDraft} onChange={event => setEditDraft(event.target.value)} maxLength={4000} required /></label>
-        {actionError && <p className="form-error" role="alert">{actionError}</p>}
-        <button className="primary-button" disabled={!editDraft.trim() || working}>{working ? "Saving…" : "Save changes"}</button>
       </form>
     </ChatDialog>}
     {!!deleteTargets.length && <ChatDialog title={deleteTargets.length === 1 ? "Delete message?" : `Delete ${deleteTargets.length} messages?`} onClose={() => { if (!working) setDeleteTargets([]); }}>

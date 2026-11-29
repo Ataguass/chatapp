@@ -3,7 +3,7 @@
 import { Fragment, memo } from "react";
 import type { ConversationReadCursorView, ConversationSummary, DeliveryCursor, PublicMessage } from "@messaging/contracts";
 import { receiptLabel } from "../lib/conversation-signals";
-import { attachmentUrl } from "./conversation-media";
+import { formatMediaSize, privateMediaUrl } from "../lib/media";
 import { Avatar, Icon } from "./ui";
 
 const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -13,12 +13,7 @@ export function timeLabel(value: string) {
   return timeFormatter.format(new Date(value));
 }
 
-function formatBytes(size: number) {
-  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export const TimelineMessages = memo(function TimelineMessages({ messages, conversation, userId, checkedIds, selecting, working, reads, deliveries, onToggle, onActions }: {
+export const TimelineMessages = memo(function TimelineMessages({ messages, conversation, userId, checkedIds, selecting, working, reads, deliveries, onToggle, onActions, onOpenMedia }: {
   messages: PublicMessage[];
   conversation: ConversationSummary;
   userId: string;
@@ -29,6 +24,7 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
   deliveries: DeliveryCursor[];
   onToggle: (id: string) => void;
   onActions: (message: PublicMessage) => void;
+  onOpenMedia: (id: string) => void;
 }) {
   const participants = new Map(conversation.participants.map(person => [person.id, person.displayName]));
   const peers = [...participants.keys()].filter(id => id !== userId);
@@ -49,12 +45,12 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
         receipt={message.senderId === userId ? receiptLabel(message, positions, reads, deliveries, peers, conversation.type === "group") : "Sent"}
         group={conversation.type === "group"} grouped={grouped} selecting={selecting} checked={checked.has(message.id)}
         working={working} replyAuthor={replySender === userId ? "You" : participants.get(replySender ?? "") ?? "Message"}
-        onToggle={() => onToggle(message.id)} onActions={() => onActions(message)} />
+        onToggle={() => onToggle(message.id)} onActions={() => onActions(message)} onOpenMedia={onOpenMedia} />
     </Fragment>;
   });
 });
 
-function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, receipt, onToggle, onActions }: {
+function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, receipt, onToggle, onActions, onOpenMedia }: {
   message: PublicMessage;
   mine: boolean;
   author: string;
@@ -67,9 +63,10 @@ function MessageRow({ message, mine, author, group, grouped, selecting, checked,
   receipt: string;
   onToggle: () => void;
   onActions: () => void;
+  onOpenMedia: (id: string) => void;
 }) {
   const attachment = !message.deletedAt ? message.attachment : null;
-  const download = attachment ? attachmentUrl(attachment) : undefined;
+  const download = attachment ? privateMediaUrl(attachment.downloadPath) : null;
   const time = timeLabel(message.createdAt);
   return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}${grouped ? " is-grouped" : ""}`}>
     {selecting && !message.deletedAt && <label className="message-checkbox"><input type="checkbox" checked={checked} onChange={onToggle} aria-label={`Select message at ${time}`} /></label>}
@@ -84,11 +81,17 @@ function MessageRow({ message, mine, author, group, grouped, selecting, checked,
           <strong>{replyAuthor}</strong><span>{message.replyTo.deletedAt ? "Message deleted" : message.replyTo.content || "Attachment"}</span>
         </blockquote>}
         {message.deletedAt ? <em>Message deleted</em> : message.content && <p>{message.content}</p>}
-        {attachment && <a className={`attachment-card${message.type === "image" ? " has-preview" : ""}`} href={download} target="_blank" rel="noreferrer">
-          {message.type === "image" && <img className="attachment-preview" src={download} alt="" loading="lazy" decoding="async" onError={event => { event.currentTarget.hidden = true; }} />}
-          <span className="attachment-icon"><Icon name={message.type === "image" ? "image" : "paperclip"} /></span>
-          <span><strong>{attachment.fileName}</strong><small>{attachment.contentType} · {formatBytes(attachment.sizeBytes)}</small></span>
-        </a>}
+        {attachment && (download ? message.type === "image" || message.type === "video"
+          ? <button type="button" className={`attachment-card${message.type === "image" ? " has-preview" : ""}`} aria-label={`View ${attachment.fileName}`}
+              onClick={() => onOpenMedia(attachment.id)}>
+              {message.type === "image" && <img className="attachment-preview" src={download} alt="" loading="lazy" decoding="async" onError={event => { event.currentTarget.hidden = true; }} />}
+              <span className="attachment-icon"><Icon name={message.type === "image" ? "image" : "play"} /></span>
+              <span><strong>{attachment.fileName}</strong><small>{formatMediaSize(attachment.sizeBytes)}</small></span>
+            </button>
+          : <a className="attachment-card" href={download} target="_blank" rel="noreferrer">
+              <span className="attachment-icon"><Icon name="paperclip" /></span>
+              <span><strong>{attachment.fileName}</strong><small>{attachment.contentType} · {formatMediaSize(attachment.sizeBytes)}</small></span>
+            </a> : <small>Attachment unavailable</small>)}
         {!message.deletedAt && message.reactions?.length > 0 && <ul className="message-reactions" aria-label="Reactions">
           {message.reactions.map(({ emoji, count, reactedByMe }) => <li key={emoji} aria-label={`${emoji}, ${count}${reactedByMe ? ", including you" : ""}`}>{emoji} {count}</li>)}
         </ul>}

@@ -23,8 +23,9 @@ const proxy = withUpstreamErrors(async (request: Request, context: { params: Pro
 
   const headers = new Headers({ Authorization: `Bearer ${accessToken}` });
   const expectedAccount = request.headers.get("x-chatapp-message-account");
-  if (expectedAccount !== null && request.method === "POST" && path.length === 3 &&
-      path[0] === "conversations" && (path[2] === "messages" || path[2] === "attachments")) {
+  const outboxWrite = path[0] === "conversations" && path.length === 3 && (path[2] === "messages" || path[2] === "attachments");
+  const storyWrite = path[0] === "stories" && (path.length === 1 || path.length === 2 && path[1] === "media");
+  if (expectedAccount !== null && request.method === "POST" && (outboxWrite || storyWrite)) {
     const actor = await readJson<PublicUser>(await fetchUpstream(backendUrl("/v1/auth/me"), {
       headers, cache: "no-store", signal: request.signal,
     }, 5000));

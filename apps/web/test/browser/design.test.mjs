@@ -168,9 +168,10 @@ test("Forest workspace design with the disposable RC3 backend", { timeout: 100_0
     assert.equal(await evaluate(`(() => {
       const row = document.querySelector('.workspace-row:has(.group-actions)');
       const copy = row.querySelector('.workspace-row-copy');
+      const action = row.querySelector('.group-actions summary').getBoundingClientRect();
       return copy.clientWidth >= 140 && row.scrollWidth <= row.clientWidth + 1 &&
-        row.querySelector('.group-actions').getBoundingClientRect().top >= copy.getBoundingClientRect().bottom;
-    })()`), true, "group actions wrap below readable names");
+        action.left >= copy.getBoundingClientRect().right && action.width >= 44 && action.height >= 44;
+    })()`), true, "contextual group actions fit beside readable names with a 44px target");
     await capture("mobile-group-details-dark");
     await key("Escape", 27);
     await waitFor("!document.querySelector('dialog[open]')");
@@ -232,8 +233,25 @@ test("Forest workspace design with the disposable RC3 backend", { timeout: 100_0
     for (const theme of ["light", "dark"]) {
       await preference(theme);
       await waitFor(`document.documentElement.dataset.theme === "${theme}"`);
-      await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-      const { data } = await send("Page.captureScreenshot", { format: "png", fromSurface: true });
+      // A compositor capture can return the previous theme after the root attribute changes.
+      // Confirm the actual frame belongs to the requested theme before sampling the original points.
+      let data;
+      for (let attempt = 0; attempt < 6 && !data; attempt++) {
+        await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+        const snapshot = await send("Page.captureScreenshot", { format: "png", fromSurface: true });
+        const painted = await evaluate(`(async () => {
+          const frame = new Image();
+          frame.src = "data:image/png;base64,${snapshot.data}";
+          await frame.decode();
+          const canvas = document.createElement("canvas");
+          canvas.width = canvas.height = 1;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(frame, 0, 0);
+          return ctx.getImageData(0, 0, 1, 1).data[1] < 128 ? "dark" : "light";
+        })()`);
+        if (painted === theme) data = snapshot.data;
+      }
+      assert.ok(data, `Compositor never painted the selected ${theme} theme`);
       samples[theme] = {};
       for (const [foreground, background, minimum = 4.5] of [
         [".theirs .message-bubble p", ".theirs .message-bubble"],
