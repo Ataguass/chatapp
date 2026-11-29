@@ -307,7 +307,7 @@ test("Forest workspace design with the disposable RC3 backend", { timeout: 100_0
     await capture("desktop-incoming-call-dark");
     await button("Decline");
     await click('a[href="#calls"].workspace-nav-link');
-    await bodyHas("Missed · Voice");
+    await bodyHas("Declined · Voice");
     await capture("desktop-calls-dark");
     await viewport(390, 844);
     await capture("mobile-calls-dark");

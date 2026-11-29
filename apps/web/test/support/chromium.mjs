@@ -19,6 +19,7 @@ export async function openChromium(options = {}) {
   if (options.profile) await rm(devToolsPort, { force: true });
   const browser = spawn(executable, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
+    ...(options.fakeMedia ? ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"] : []),
     "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: "ignore", windowsHide: true });
   const done = once(browser, "close").catch(() => undefined);
   let socket;
@@ -28,7 +29,8 @@ export async function openChromium(options = {}) {
   async function close() {
     if (options.profile && socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
       socket.send(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, method: "Browser.close" }));
-      await Promise.race([done, delay(1500)]);
+      // Closing a persistent profile flushes its storage before the next browser opens it.
+      await Promise.race([done, delay(5000)]);
     }
     socket?.close();
     if (browser.pid && browser.exitCode === null) browser.kill();
@@ -55,30 +57,30 @@ export async function openChromium(options = {}) {
         pending.delete(message.id);
         if (message.error) call?.reject(new Error(message.error.message));
         else call?.resolve(message.result);
-      } else events.get(message.method)?.(message.params);
+      } else events.get((message.sessionId ?? "") + ":" + message.method)?.(message.params);
     });
     socket.addEventListener("close", () => {
       for (const call of pending.values()) call.reject(new Error("Browser DevTools closed"));
       pending.clear();
     });
-    function send(method, params = {}) {
+    function send(method, params = {}, sessionId) {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(JSON.stringify({ id, method, params, sessionId }));
       });
     }
-    async function evaluate(expression) {
-      const response = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    async function evaluate(expression, sessionId) {
+      const response = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
       if (response.exceptionDetails) {
         const detail = response.exceptionDetails.exception?.description?.split("\n", 1)[0] ?? response.exceptionDetails.text;
         throw new Error("Browser condition or action threw: " + detail);
       }
       return response.result.value;
     }
-    async function waitFor(expression) {
+    async function waitFor(expression, sessionId) {
       for (let i = 0; i < 150; i++) {
-        if (await evaluate(expression)) return;
+      if (await evaluate(expression, sessionId)) return;
         await delay(100);
       }
       throw new Error("Timed out waiting for browser condition: " + expression);
@@ -89,7 +91,19 @@ export async function openChromium(options = {}) {
         key, code: key, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, text, unmodifiedText: text });
       await send("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode });
     }
-    return { send, evaluate, waitFor, key, close, on: (name, handler) => events.set(name, handler) };
+    async function newTab() {
+      const { targetId } = await send("Target.createTarget", { url: "about:blank", background: true });
+      const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+      await send("Page.enable", {}, sessionId);
+      return {
+        send: (method, params) => send(method, params, sessionId),
+        evaluate: expression => evaluate(expression, sessionId),
+        waitFor: expression => waitFor(expression, sessionId),
+        close: () => send("Target.closeTarget", { targetId }),
+      };
+    }
+    await send("Page.enable");
+    return { send, evaluate, waitFor, key, close, newTab, on: (name, handler) => events.set(":" + name, handler) };
   } catch (error) {
     await close();
     throw error;

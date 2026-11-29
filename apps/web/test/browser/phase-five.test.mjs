@@ -356,7 +356,9 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
     if (process.env.WEB_PHASE5_DISPOSABLE_EXPIRY === "1") {
       assert.equal(backend, "http://127.0.0.1:14480");
       assert.match(published.id, /^[a-f0-9-]{36}$/);
-      await promisify(execFile)("docker", ["--context", "desktop-linux", "exec", "chatapp-web5-verification-postgres-1",
+      const database = process.env.WEB_TEST_DB_CONTAINER ?? "chatapp-web5-verification-postgres-1";
+      assert.match(database, /^chatapp-web[56]-verification-postgres-1$/);
+      await promisify(execFile)("docker", ["--context", "desktop-linux", "exec", database,
         "psql", "-U", "messaging", "-d", "messaging", "-v", "ON_ERROR_STOP=1", "-c",
         `UPDATE stories SET created_at=now()-interval '25 hours', expires_at=now()-interval '1 second' WHERE id='${published.id}'`], { windowsHide: true });
     } else {

@@ -8,7 +8,8 @@ import { ChatDialog } from "./chat-dialog";
 import { ChatSettings, type ProfileFields } from "./chat-settings";
 import { CallHistory } from "./call-history";
 import { ConversationDetails, InvitationDialog } from "./conversation-details";
-import { CallPanel, useDirectCall } from "./direct-call";
+import { CallPanel } from "./direct-call";
+import { useDirectCall } from "../lib/calls/use-direct-call";
 import { mergeMessages } from "../lib/message-history";
 import { api } from "../lib/client-api";
 import { Avatar, ContextActions, Icon, SkeletonList } from "./ui";
@@ -1032,7 +1033,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     </section>
 
     {notice && <div className="app-toast" role="status"><span>{notice}</span><button className="icon-button" type="button" aria-label="Dismiss message" onClick={() => setNotice("")}><Icon name="close" size={16} /></button></div>}
-    {call.view && <CallPanel key={call.view.callId} call={call.view} name={callName} onAccept={() => void call.accept()} onEnd={call.end} />}
+    {call.view && <CallPanel key={call.view.callId} call={call.view} name={callName} onAccept={call.accept} onEnd={call.end} onResume={call.resume} onCamera={call.camera} />}
     {detailsOpen && selected && <ConversationDetails conversation={selected} userId={user.id} onClose={() => setDetailsOpen(false)}
       membershipVersion={`${membershipVersions[selected.id] ?? 0}:${connectionVersion}`} messages={messages}
       hasOlder={!!olderCursors[selected.id]} olderLoading={olderLoading} onLoadOlder={loadOlder} historyLoading={historyLoading}

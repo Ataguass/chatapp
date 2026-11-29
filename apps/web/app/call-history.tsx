@@ -3,9 +3,11 @@
 import { useEffect, useState } from "react";
 import type { CallKind, DirectCallRecord } from "@messaging/contracts";
 import { api } from "../lib/client-api";
+import { callHistoryDetails } from "../lib/calls/history";
 import { Avatar, Icon, SkeletonList } from "./ui";
 
 type CallPage = { calls: DirectCallRecord[]; nextCursor: string | null };
+const callDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 export function CallHistory({ userId, contactName, online, calling, historyVersion, onOpenChat, onCall }: {
   userId: string;
@@ -46,8 +48,8 @@ export function CallHistory({ userId, contactName, online, calling, historyVersi
     finally { setBusy(false); }
   }
 
-  const missed = (row: DirectCallRecord) => row.recipientId === userId && !row.acceptedAt && !!row.endedAt;
-  const filtered = filter === "missed" ? rows.filter(missed) : rows;
+  const filtered = rows.map(row => ({ row, detail: callHistoryDetails(row, userId) }))
+    .filter(({ detail }) => filter !== "missed" || detail.missed);
 
   return <div className="workspace-body">
     <header className="workspace-heading"><span className="workspace-heading-icon"><Icon name="phone" /></span><h1>Calls</h1><p>Your voice and video call history.</p></header>
@@ -60,16 +62,13 @@ export function CallHistory({ userId, contactName, online, calling, historyVersi
       {!filtered.length && busy && <SkeletonList label="Loading calls…" />}
       {!filtered.length && !busy && !error && <div className="workspace-empty"><Icon name="history" size={28} /><strong>{filter === "missed" ? "No missed calls" : "No calls yet"}</strong>
         {filter === "all" && <p>Open a direct chat to start a voice or video call.</p>}</div>}
-      {filtered.map(row => {
+      {filtered.map(({ row, detail }) => {
         const name = contactName(row.conversationId);
-        const status = missed(row) ? "Missed" : !row.endedAt ? row.acceptedAt ? "In progress" : "Ringing" :
-          row.endReason === "offline" ? "Offline" : row.endReason === "declined" ? "Declined" :
-          row.endReason === "no_answer" ? "No answer" : row.acceptedAt ? (row.callerId === userId ? "Outgoing" : "Incoming") : "Ended";
         return <div className="workspace-row call-record" key={row.id}>
           <Avatar name={name ?? "Contact"} />
-          <div className="workspace-row-copy"><strong>{name ?? "Chat contact"}</strong><span className={status === "Missed" ? "is-missed" : undefined}>
-            {status} · {row.kind === "video" ? "Video" : "Voice"} · <time dateTime={row.startedAt}>{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.startedAt))}</time>
-          </span></div>
+          <div className="workspace-row-copy"><strong>{name ?? "Chat contact"}</strong><span className={detail.missed ? "is-missed" : undefined}>
+            {detail.status} · {row.kind === "video" ? "Video" : "Voice"} · <time dateTime={row.startedAt}>{callDate.format(new Date(row.startedAt))}</time>
+          </span><span className="call-record-direction">{detail.direction}{detail.duration ? ` · ${detail.duration}` : ""}</span></div>
           {name && <div className="workspace-row-actions">
             <button className="icon-button chat-tool" type="button" aria-label={`Open chat with ${name}`} title="Open chat" onClick={() => onOpenChat(row.conversationId)}><Icon name="message" size={18} /></button>
             <button className="icon-button chat-tool" type="button" aria-label={`Call ${name} again`} title={online ? "Call again" : "Connect to place a call"} disabled={!online || calling} onClick={() => onCall(row.conversationId, row.kind)}><Icon name={row.kind === "video" ? "video" : "phone"} size={18} /></button>

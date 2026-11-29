@@ -12,6 +12,7 @@
     "test:browser": "node test/support/run-local.mjs browser",
     "test:design": "node test/support/run-local.mjs design",
     "test:media": "node test/support/run-local.mjs media",
+    "test:calls": "node test/support/run-local.mjs calls",
     "test": "pnpm run test:unit && node test/support/run-local.mjs"
   },
   "dependencies": {

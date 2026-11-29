@@ -99,6 +99,10 @@ test("durable drafts and sends recover across actual browser processes and accou
     await tab.open("#chat/" + direct.id);
     await tab.waitFor("!!document.querySelector('.messenger, .auth-form')");
     if (await tab.evaluate("!!document.querySelector('.auth-form')")) await login(tab, credentials);
+    await tab.waitFor("!!document.querySelector('.composer textarea')");
+    const restored = await tab.evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(before)}))`);
+    assert.equal(restored?.conversationId, direct.id, "the same profile held the queued send after browser restart");
+    assert.equal(restored?.status, "failed");
     await tab.text("Send failed");
     assert.equal(await tab.evaluate(`Object.keys(localStorage).find(key=>key.includes(".send:"))`), before);
     await tab.waitFor("document.querySelector('.composer textarea')?.value === 'Bring the river map'");
