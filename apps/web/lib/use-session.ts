@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PublicUser } from "@messaging/contracts";
 import { ApiError } from "./http-error.ts";
-import { getBrowserSession } from "./browser-session.ts";
+import { getBrowserSession, sessionChangeKey } from "./browser-session.ts";
 import { sessionRejected } from "./client-api.ts";
 
 export function useSession() {
@@ -51,15 +51,24 @@ export function useSession() {
   useEffect(() => {
     const resume = () => check();
     const visible = () => { if (document.visibilityState === "visible") check(); };
+    const cookieChanged = (event: StorageEvent) => {
+      if (event.key !== sessionChangeKey) return;
+      pending.current?.abort();
+      setUser(null);
+      setStatus("checking");
+      check();
+    };
     check();
     window.addEventListener("online", resume);
     window.addEventListener(sessionRejected, resume);
+    window.addEventListener("storage", cookieChanged);
     document.addEventListener("visibilitychange", visible);
     return () => {
       pending.current?.abort();
       clearTimeout(retry.current);
       window.removeEventListener("online", resume);
       window.removeEventListener(sessionRejected, resume);
+      window.removeEventListener("storage", cookieChanged);
       document.removeEventListener("visibilitychange", visible);
     };
   }, [check]);

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-export async function openChromium() {
+export async function openChromium(options = {}) {
   const executable = process.env.WEB_TEST_BROWSER ?? [
     "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
     "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -14,7 +14,9 @@ export async function openChromium() {
     "/usr/bin/chromium",
   ].find(existsSync);
   if (!executable) throw new Error("Set WEB_TEST_BROWSER to an installed Chromium-family browser");
-  const profile = await mkdtemp(join(tmpdir(), "chatapp-web-"));
+  const profile = options.profile ?? await mkdtemp(join(tmpdir(), "chatapp-web-"));
+  const devToolsPort = join(profile, "DevToolsActivePort");
+  if (options.profile) await rm(devToolsPort, { force: true });
   const browser = spawn(executable, ["--headless=new", "--disable-gpu", "--no-first-run", "--disable-extensions",
     "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: "ignore", windowsHide: true });
@@ -24,15 +26,19 @@ export async function openChromium() {
   const events = new Map();
   let nextId = 0;
   async function close() {
+    if (options.profile && socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
+      socket.send(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, method: "Browser.close" }));
+      await Promise.race([done, delay(1500)]);
+    }
     socket?.close();
     if (browser.pid && browser.exitCode === null) browser.kill();
     await Promise.race([done, delay(3000)]);
-    await rm(profile, { force: true, recursive: true, maxRetries: 5, retryDelay: 150 });
+    if (!options.profile) await rm(profile, { force: true, recursive: true, maxRetries: 5, retryDelay: 150 });
   }
   try {
     let port;
     for (let i = 0; i < 90; i++) {
-      try { port = (await readFile(join(profile, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0]; break; }
+      try { port = (await readFile(devToolsPort, "utf8")).split(/\r?\n/)[0]; break; }
       catch { await delay(100); }
     }
     if (!port) throw new Error("Browser DevTools was not ready");
@@ -51,6 +57,10 @@ export async function openChromium() {
         else call?.resolve(message.result);
       } else events.get(message.method)?.(message.params);
     });
+    socket.addEventListener("close", () => {
+      for (const call of pending.values()) call.reject(new Error("Browser DevTools closed"));
+      pending.clear();
+    });
     function send(method, params = {}) {
       const id = ++nextId;
       return new Promise((resolve, reject) => {
@@ -60,7 +70,10 @@ export async function openChromium() {
     }
     async function evaluate(expression) {
       const response = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-      if (response.exceptionDetails) throw new Error("Browser condition or action threw");
+      if (response.exceptionDetails) {
+        const detail = response.exceptionDetails.exception?.description?.split("\n", 1)[0] ?? response.exceptionDetails.text;
+        throw new Error("Browser condition or action threw: " + detail);
+      }
       return response.result.value;
     }
     async function waitFor(expression) {

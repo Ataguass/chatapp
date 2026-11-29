@@ -2,6 +2,8 @@ import { cookies } from "next/headers";
 import { backendUrl, getAccessToken } from "@/lib/server-auth";
 import { rejectForeignRequest } from "@/lib/request-origin";
 import { fetchUpstream, withUpstreamErrors } from "@/lib/server-upstream";
+import { readJson } from "@/lib/http-error";
+import type { PublicUser } from "@messaging/contracts";
 
 const forwardedHeaders = [
   "content-type", "x-file-name", "x-client-message-id", "x-reply-to-message-id", "x-message-text", "content-encoding", "range",
@@ -20,6 +22,16 @@ const proxy = withUpstreamErrors(async (request: Request, context: { params: Pro
   if (!accessToken) return Response.json({ error: "unauthorized" }, { status: 401 });
 
   const headers = new Headers({ Authorization: `Bearer ${accessToken}` });
+  const expectedAccount = request.headers.get("x-chatapp-message-account");
+  if (expectedAccount !== null && request.method === "POST" && path.length === 3 &&
+      path[0] === "conversations" && (path[2] === "messages" || path[2] === "attachments")) {
+    const actor = await readJson<PublicUser>(await fetchUpstream(backendUrl("/v1/auth/me"), {
+      headers, cache: "no-store", signal: request.signal,
+    }, 5000));
+    if (actor.id !== expectedAccount) {
+      return Response.json({ error: "account_changed" }, { status: 409, headers: { "Cache-Control": "no-store" } });
+    }
+  }
   for (const name of forwardedHeaders) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);

@@ -1,17 +1,25 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import type { ConversationSummary, PublicUser } from "@messaging/contracts";
+import type { ConversationSummary, PublicMessage, PublicUser } from "@messaging/contracts";
 import { api } from "../lib/client-api";
+import { ApiError } from "../lib/http-error";
 import { ChatDialog } from "./chat-dialog";
-import { Avatar } from "./ui";
+import { Avatar, SkeletonList } from "./ui";
+import { ConversationMedia } from "./conversation-media";
 
 type Member = { user: PublicUser; role: "owner" | "admin" | "member" };
 type Invite = { id: string; expiresAt: string; maxUses: number; useCount: number; revokedAt: string | null };
 
-export function ConversationDetails({ conversation, userId, onClose, onUpdated, onLeft }: {
+export function ConversationDetails({ conversation, userId, membershipVersion, messages, hasOlder, olderLoading, historyLoading, onLoadOlder, onClose, onUpdated, onLeft }: {
   conversation: ConversationSummary;
   userId: string;
+  membershipVersion: string;
+  messages: PublicMessage[];
+  hasOlder: boolean;
+  olderLoading: boolean;
+  historyLoading: boolean;
+  onLoadOlder: () => Promise<void>;
   onClose: () => void;
   onUpdated: (conversation: ConversationSummary) => void;
   onLeft: () => void;
@@ -20,8 +28,9 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
   const group = conversation.type === "group";
   const peer = conversation.participants.find(person => person.id !== userId);
   const [settings, setSettings] = useState<{ pushMuted: boolean } | null>(null);
-  const [title, setTitle] = useState(conversation.title ?? "");
-  const [members, setMembers] = useState<Member[]>([]);
+  const [titleEdit, setTitleEdit] = useState<string | null>(null);
+  const title = titleEdit ?? conversation.title ?? "";
+  const [memberSnapshot, setMemberSnapshot] = useState<{ version: string; members: Member[] } | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [inviteLink, setInviteLink] = useState("");
   const [search, setSearch] = useState("");
@@ -32,6 +41,10 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [mediaOpen, setMediaOpen] = useState(false);
+  const [memberLoadFailed, setMemberLoadFailed] = useState(false);
+  const loadedVersion = `${membershipVersion}:${revision}`;
+  const members = memberSnapshot?.version === loadedVersion ? memberSnapshot.members : [];
   const role = members.find(member => member.user.id === userId)?.role;
   const manages = role === "owner" || role === "admin";
 
@@ -41,11 +54,18 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
     void api<{ pushMuted: boolean }>(`${path}/settings`, { signal })
       .then(value => { if (!signal.aborted) setSettings(value); })
       .catch(() => { if (!signal.aborted) setError("Couldn't load conversation settings."); });
-    if (group) void api<Member[]>(`${path}/members`, { signal })
-      .then(value => { if (!signal.aborted) setMembers(value); })
-      .catch(() => { if (!signal.aborted) setError("Couldn't load group members."); });
+    if (group) {
+      setMemberLoadFailed(false);
+      void api<Member[]>(`${path}/members`, { signal })
+        .then(value => { if (!signal.aborted) setMemberSnapshot({ version: loadedVersion, members: value }); })
+        .catch(error => {
+          if (signal.aborted) return;
+          setMemberLoadFailed(true);
+          if (error instanceof ApiError && (error.status === 403 || error.status === 404)) onLeft();
+        });
+    }
     return () => controller.abort();
-  }, [group, path, revision]);
+  }, [group, path, loadedVersion]);
 
   useEffect(() => {
     if (!manages) return;
@@ -54,7 +74,15 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
       .then(value => { if (!controller.signal.aborted) setInvites(value); })
       .catch(() => { if (!controller.signal.aborted) setError("Couldn't load group invitations."); });
     return () => controller.abort();
-  }, [manages, path, revision]);
+  }, [manages, path, loadedVersion]);
+
+  useEffect(() => {
+    if (memberSnapshot?.version !== loadedVersion) {
+      setPending(null);
+      setInviteLink("");
+      setTitleEdit(null);
+    }
+  }, [membershipVersion]);
 
   useEffect(() => {
     if (!manages || search.trim().length < 2) { setPeople([]); return; }
@@ -71,7 +99,10 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
     if (busy) return;
     setBusy(true); setError(""); setFeedback("");
     try { await action(); }
-    catch { setError(fallback); }
+    catch (caught) {
+      if (caught instanceof ApiError && caught.status === 403 && group) setRevision(value => value + 1);
+      setError(fallback);
+    }
     finally { setBusy(false); }
   }
 
@@ -100,12 +131,17 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
           event.preventDefault();
           void run(async () => {
             onUpdated(await api<ConversationSummary>(path, { method: "PATCH", body: JSON.stringify({ title: title.trim() }) }));
+            setTitleEdit(null);
             setFeedback("Group name saved.");
           }, "Couldn't rename the group.");
-        }}><label>Group name<input value={title} onChange={event => setTitle(event.target.value)} maxLength={120} required /></label>
+        }}><label>Group name<input value={title} onChange={event => setTitleEdit(event.target.value)} maxLength={120} required /></label>
           <button type="submit" className="quiet-button" disabled={busy || !title.trim() || title.trim() === conversation.title}>Save group name</button>
         </form>}
         <section aria-label="Group members"><h3>Members</h3>
+          {memberSnapshot?.version !== loadedVersion && !memberLoadFailed && <SkeletonList label="Loading group members…" />}
+          {memberLoadFailed && <div className="notice-stack"><p role="alert" className="form-error">Couldn't load group members.</p>
+            <button type="button" className="quiet-button" onClick={() => setRevision(value => value + 1)}>Retry members</button>
+          </div>}
           {members.map(member => <div className="workspace-row" key={member.user.id}>
             <Avatar name={member.user.displayName} size="sm" />
             <div className="workspace-row-copy"><strong>{member.user.displayName}{member.user.id === userId ? " · You" : ""}</strong><span>{member.role} · @{member.user.username}</span></div>
@@ -161,6 +197,10 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
           onLeft();
         })}>Leave group</button>}
       </>}
+      <details className="shared-media" open={mediaOpen} onToggle={event => setMediaOpen(event.currentTarget.open)}>
+        <summary>Shared media and files</summary>
+        {mediaOpen && <ConversationMedia messages={messages} loading={historyLoading} hasOlder={hasOlder} olderLoading={olderLoading} onLoadOlder={onLoadOlder} />}
+      </details>
       {!group && peer && <button className="danger-button" type="button" disabled={busy} onClick={() => confirm(`Block ${peer.displayName}?`, async () => {
         await api(`users/${peer.id}/block`, { method: "POST" });
         onClose();
@@ -212,6 +252,7 @@ export function InvitationDialog({ initialToken, onClose, onJoined }: {
       {preview && <div className="account-confirm"><strong>{preview.title}</strong><p>{preview.joined ? "You’re already a member." : !preview.canJoin ? "This group is full." : `Invitation expires ${new Date(preview.expiresAt).toLocaleDateString()}.`}</p></div>}
       {error && <p role="alert" className="form-error">{error}</p>}
       <button className="primary-button" disabled={!token || busy || preview?.canJoin === false}>{busy ? "Checking…" : preview?.joined ? "Open group" : preview ? "Join group" : "Preview invitation"}</button>
+      {preview && !preview.joined && <button className="quiet-button" type="button" disabled={busy} onClick={onClose}>Decline invitation</button>}
     </form>
   </ChatDialog>;
 }

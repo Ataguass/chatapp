@@ -12,6 +12,7 @@ export function authError(code: string) {
     messaging_blocked: "Messaging is unavailable in this chat.",
     reply_target_not_found: "That message is no longer available. Cancel the reply and try again.",
     attachment_too_large: "This file exceeds the upload limit for its type.",
+    media_quota_exceeded: "This account has reached its media storage limit.",
     unsupported_media_type: "Choose an image, MP4 video, MP3/WAV audio file, or PDF.",
     media_signature_mismatch: "The file contents don't match the selected file type.",
     service_unavailable: "The chat service is unavailable right now.",

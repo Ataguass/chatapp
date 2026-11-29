@@ -19,7 +19,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       return await request();
     }
   } catch (error) {
-    if (error instanceof ApiError && error.status === 401 && typeof window !== "undefined") {
+    if (error instanceof ApiError && (error.status === 401 || error.message === "account_changed") && typeof window !== "undefined") {
       window.dispatchEvent(new Event(sessionRejected));
     }
     throw error;

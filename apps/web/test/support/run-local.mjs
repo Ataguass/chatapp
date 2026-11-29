@@ -5,12 +5,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { startUpstream } from "./upstream.mjs";
 
 const files = {
-  integration: "test/integration/bff.test.mjs",
-  browser: "test/browser/workspace.test.mjs",
+  integration: ["test/integration/bff.test.mjs", "test/integration/phase-four.test.mjs"],
+  browser: ["test/browser/workspace.test.mjs", "test/browser/phase-four.test.mjs"],
   design: "test/browser/design.test.mjs",
+  phase4: "test/browser/phase-four.test.mjs",
 };
-const suites = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(files);
-if (suites.some(name => !files[name])) throw new Error("Expected integration, browser, or design");
+const suites = process.argv.length > 2 ? process.argv.slice(2) : ["integration", "browser", "design"];
+if (suites.some(name => !Object.hasOwn(files, name))) throw new Error("Expected integration, browser, design or phase4");
 const backend = process.env.RC3_API_URL ?? "http://127.0.0.1:14480";
 const port = Number(process.env.WEB_TEST_PORT ?? 14302);
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error("WEB_TEST_PORT must be a loopback test port");
@@ -40,7 +41,7 @@ try {
   }
   if (!reachable) throw new Error("Local Next process did not become ready");
   for (const suite of suites) {
-    const test = spawn(process.execPath, ["--test", files[suite]], { env, stdio: "inherit", windowsHide: true });
+    const test = spawn(process.execPath, ["--test", "--test-concurrency=1", ...[files[suite]].flat()], { env, stdio: "inherit", windowsHide: true });
     const [code] = await once(test, "exit");
     if (code !== 0) process.exitCode = code ?? 1;
   }

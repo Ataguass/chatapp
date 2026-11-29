@@ -2,6 +2,12 @@ import { requestJson } from "./http-error.ts";
 import type { PublicUser } from "@messaging/contracts";
 import type { SocketCredentials } from "./realtime-connection.ts";
 
+export const sessionChangeKey = "chatapp.browser-session-changed";
+
+export function announceBrowserSessionChange() {
+  try { localStorage.setItem(sessionChangeKey, crypto.randomUUID()); } catch { /* Proxy actor checks still apply. */ }
+}
+
 export async function withSessionLock<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   // Cookies are shared between same-origin tabs. Serialize explicit session operations before issuing the request.
   return typeof navigator !== "undefined" && navigator.locks

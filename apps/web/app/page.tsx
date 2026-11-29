@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { io, type Socket } from "socket.io-client";
-import type { ConversationPage, ConversationSummary, MessageDeletedEvent, MessagePage, PublicMessage, PublicUser } from "@messaging/contracts";
+import type { ConversationPage, ConversationReadCursorEvent, ConversationSummary, MessageDeletedEvent, MessagePage, MessageReactionEvent, PublicMessage, PublicUser } from "@messaging/contracts";
 import { ChatDialog } from "./chat-dialog";
 import { ChatSettings, type ProfileFields } from "./chat-settings";
 import { CallHistory } from "./call-history";
@@ -18,12 +18,17 @@ import { AuthScreen } from "./auth-screen";
 import { authError } from "../lib/user-errors";
 import { ApiError } from "../lib/http-error";
 import { useSession } from "../lib/use-session";
-import { acquireSocketToken, withSessionLock } from "../lib/browser-session";
+import { acquireSocketToken, announceBrowserSessionChange, withSessionLock } from "../lib/browser-session";
 import { connectionLabel, manageRealtime, type ConnectionState } from "../lib/realtime-connection";
-import { createMessageAttempt, sendAttempt, type MessageAttempt, type OutboxEntry } from "../lib/message-outbox";
+import { createMessageAttempt } from "../lib/message-outbox";
+import { useChatQueue } from "../lib/use-chat-queue";
+import { applyReaction, comparePosition } from "../lib/conversation-signals";
+import { useConversationSignals } from "../lib/use-conversation-signals";
 import { syncTimeline } from "../lib/timeline-sync";
 
 const noMessages: PublicMessage[] = [];
+const supportedAttachmentTypes = new Set(["image/jpeg", "image/png", "image/webp", "video/mp4", "audio/mpeg", "audio/wav", "application/pdf"]);
+const commonReactions = [["👍", "Thumbs up"], ["❤️", "Heart"], ["😂", "Laugh"], ["🎉", "Celebrate"]] as const;
 type ModalMode = "chat" | "group" | null;
 type Workspace = "chats" | "calls" | "settings";
 const navigation = [
@@ -54,7 +59,10 @@ export default function Home() {
       <p role="alert">The chat service is temporarily unavailable.</p>
       <button className="primary-button" onClick={() => session.check()}>Try again</button>
     </main>;
-    return <AuthScreen notice={session.notice} onAuthenticated={session.authenticate} />;
+    return <AuthScreen notice={session.notice} onAuthenticated={account => {
+      session.authenticate(account);
+      announceBrowserSessionChange();
+    }} />;
   }
   return <ChatWorkspace key={session.user.id} user={session.user} onProfile={session.setUser}
     onSignedOut={session.signOut} sessionUnavailable={session.status === "unavailable"} checkSession={session.check} />;
@@ -68,9 +76,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [timelines, setTimelines] = useState<Record<string, PublicMessage[]>>({});
   const [unread, setUnread] = useState<Record<string, number>>({});
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [outbox, setOutbox] = useState<Record<string, OutboxEntry>>({});
-  const sending = useRef(new Set<string>());
+  const [membershipVersions, setMembershipVersions] = useState<Record<string, number>>({});
+  const unreadIds = useRef(new Map<string, Map<string, string>>());
+  const deliveryAttempts = useRef(new Map<string, string>());
+  const observedPositions = useRef(new Map<string, string>());
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "groups">("all");
   const [modal, setModal] = useState<ModalMode>(null);
@@ -125,7 +134,13 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const visibleChatRef = useRef<string | null>(null);
   const userId = user.id;
-  const draft = selectedId ? drafts[selectedId] ?? "" : "";
+  const receiveConfirmed = useRef<(conversationId: string, messages: PublicMessage[]) => void>(() => undefined);
+  const canSend = useCallback((id: string) => scope.current && knownConversations.current.has(id), []);
+  const queue = useChatQueue(userId, !sessionUnavailable && inboxState === "ready", canSend,
+    message => receiveConfirmed.current(message.conversationId, [message]));
+  const { drafts, sends: outbox, confirm: confirmSends, invalidate: invalidateQueue } = queue;
+  const draftRecord = selectedId ? drafts[selectedId] : undefined;
+  const draft = draftRecord?.content ?? "";
   const historyState = selectedId ? history[selectedId] ?? "loading" : "loading";
   const historyLoading = historyState === "loading";
   useEffect(() => { scope.current = true; return () => { scope.current = false; }; }, []);
@@ -139,22 +154,35 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     setTimelines(current => ({ ...current, [id]: [] }));
     setOlderCursors(current => ({ ...current, [id]: null }));
     setHistory(current => ({ ...current, [id]: "loading" }));
+    unreadIds.current.delete(id);
+    deliveryAttempts.current.delete(id);
+    observedPositions.current.delete(id);
     setUnread(current => ({ ...current, [id]: 0 }));
-    setDrafts(current => ({ ...current, [id]: "" }));
-    setOutbox(current => Object.fromEntries(Object.entries(current).filter(([, attempt]) => attempt.conversationId !== id)));
+    invalidateQueue(id);
+    setChosenFiles(current => {
+      if (!current[id]) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
     if (selectedRef.current === id) {
       setConnectionVersion(version => version + 1);
       setDetailsOpen(false); setMessageAction(null); setReplyTarget(null); setEditTarget(null);
       setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setForwardTargets([]);
     }
-  }, []);
+  }, [invalidateQueue]);
   const call = useDirectCall(liveSocket, userId, setNotice);
   const messages = selectedId ? timelines[selectedId] ?? noMessages : noMessages;
 
   useEffect(() => {
     selectedRef.current = selectedId;
-    visibleChatRef.current = workspace === "chats" && (mobileChatOpen || !window.matchMedia("(max-width: 760px)").matches)
-      ? selectedId : null;
+    const viewport = window.matchMedia("(max-width: 760px)");
+    const updateVisibility = () => {
+      visibleChatRef.current = workspace === "chats" && (mobileChatOpen || !viewport.matches) ? selectedId : null;
+    };
+    updateVisibility();
+    viewport.addEventListener("change", updateVisibility);
+    return () => viewport.removeEventListener("change", updateVisibility);
   }, [mobileChatOpen, selectedId, workspace]);
 
   useEffect(() => {
@@ -173,6 +201,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   }, []);
 
   const selected = conversations.find(item => item.id === selectedId) ?? null;
+  const signals = useConversationSignals(workspace === "chats" && historyState !== "denied" && selected ? selected.id : null,
+    userId, liveSocket, socketOnline, connectionVersion);
   const visibleConversations = useMemo(() => {
     const query = sidebarQuery.trim().toLowerCase();
     return conversations.filter(conversation => (filter === "all" || conversation.type === "group") &&
@@ -189,15 +219,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
 
   const addMessages = useCallback((conversationId: string, incoming: PublicMessage[]) => {
     if (!incoming.length) return;
-    setOutbox(current => {
-      let next = current;
-      for (const message of incoming) {
-        if (message.senderId !== userId || current[message.clientMessageId]?.conversationId !== conversationId) continue;
-        if (next === current) next = { ...current };
-        delete next[message.clientMessageId];
-      }
-      return next;
-    });
+    confirmSends(conversationId, incoming);
+    let latest = observedPositions.current.get(conversationId) ?? "";
+    for (const message of incoming) if (comparePosition(message.position, latest) > 0) latest = message.position;
+    observedPositions.current.set(conversationId, latest);
     setTimelines(current => {
       const hidden = hiddenMessages.current.get(conversationId);
       const updated = mergeMessages(current[conversationId] ?? [], incoming.filter(message => !hidden?.has(message.id)),
@@ -211,7 +236,37 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           deletedAt: target.deletedAt } } : message;
       }) };
     });
+  }, [confirmSends]);
+  receiveConfirmed.current = addMessages;
+
+  const clearUnread = useCallback((id: string) => {
+    unreadIds.current.delete(id);
+    setUnread(current => current[id] ? { ...current, [id]: 0 } : current);
+  }, []);
+
+  const observeUnread = useCallback((id: string, messages: PublicMessage[]) => {
+    const ids = unreadIds.current.get(id) ?? new Map<string, string>();
+    const incoming = messages.filter(message => message.senderId !== userId && !message.deletedAt && !ids.has(message.id));
+    if (!incoming.length) return;
+    for (const message of incoming) if (ids.size < 1000) ids.set(message.id, message.position);
+    unreadIds.current.set(id, ids);
+    setUnread(current => ({ ...current, [id]: ids.size }));
   }, [userId]);
+
+  const updateReaction = useCallback((event: MessageReactionEvent) => {
+    if (!knownConversations.current.has(event.conversationId)) return;
+    setTimelines(current => {
+      const rows = current[event.conversationId];
+      if (!rows?.some(message => message.id === event.messageId && !message.deletedAt)) return current;
+      return { ...current, [event.conversationId]: rows.map(message =>
+        message.id === event.messageId && !message.deletedAt
+          ? { ...message, reactions: applyReaction(message.reactions ?? [], event, userId) } : message) };
+    });
+  }, [userId]);
+
+  const membershipChanged = useCallback((id: string) => {
+    setMembershipVersions(current => ({ ...current, [id]: (current[id] ?? 0) + 1 }));
+  }, []);
 
   const removeHidden = useCallback((conversationId: string, ids: string[]) => {
     if (!ids.length) return;
@@ -275,7 +330,9 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         if (!active || conversationsLoading.current !== additions) return;
         const newChats = [...additions.values()].reverse();
         const chats = [...newChats, ...rows.filter(row => !additions.has(row.id))];
-        knownConversations.current = new Set(chats.map(chat => chat.id));
+        const nextIds = new Set(chats.map(chat => chat.id));
+        for (const id of knownConversations.current) if (!nextIds.has(id)) invalidate(id);
+        knownConversations.current = nextIds;
         setConversations(chats);
         setInboxState("ready");
         setSelectedId(current => current && chats.some(row => row.id === current) ? current : chats[0]?.id ?? null);
@@ -303,14 +360,22 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       void loadConversations();
     });
     socket.on("message:new", (message: PublicMessage) => {
+      if (!knownConversations.current.has(message.conversationId)) return;
       addMessages(message.conversationId, [message]);
-      if (visibleChatRef.current === message.conversationId && document.visibilityState === "visible") {
+      if (visibleChatRef.current === message.conversationId && document.visibilityState === "visible" && followTail.current) {
         void api("conversations/" + message.conversationId + "/read", {
           method: "POST", body: JSON.stringify({ messageId: message.id }),
         }).catch(() => undefined);
-      } else if (message.senderId !== userId) {
-        setUnread(current => ({ ...current, [message.conversationId]: (current[message.conversationId] ?? 0) + 1 }));
-      }
+      } else observeUnread(message.conversationId, [message]);
+    });
+    socket.on("message:reaction", updateReaction);
+    socket.on("conversation:read", (event: ConversationReadCursorEvent) => {
+      if (event.userId !== userId) return;
+      const ids = unreadIds.current.get(event.conversationId);
+      const position = ids?.get(event.lastReadMessageId);
+      if (!ids || !position) return;
+      for (const [id, pending] of ids) if (comparePosition(pending, position) <= 0) ids.delete(id);
+      setUnread(current => ({ ...current, [event.conversationId]: ids.size }));
     });
     socket.on("message:deleted", (event: MessageDeletedEvent) => {
       const tombstones = deletedMessages.current.get(event.conversationId) ?? new Map<string, string>();
@@ -323,7 +388,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     socket.on("message:hidden", ({ conversationId, messageIds }: { conversationId: string; messageIds: string[] }) =>
       removeHidden(conversationId, messageIds));
     socket.on("group:updated", ({ conversation }: { conversation: ConversationSummary }) => addConversation(conversation));
-    socket.on("group:member_added", () => void loadConversations());
+    socket.on("group:role_changed", ({ conversationId }: { conversationId: string }) => membershipChanged(conversationId));
+    socket.on("group:member_added", ({ conversationId }: { conversationId: string }) => {
+      membershipChanged(conversationId); void loadConversations();
+    });
     socket.on("group:member_removed", ({ conversationId, userId: removed }: { conversationId: string; userId: string }) => {
       if (removed === userId) {
         subscriptions.delete(conversationId);
@@ -331,6 +399,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         invalidate(conversationId);
         setConversations(current => current.filter(chat => chat.id !== conversationId));
       }
+      membershipChanged(conversationId);
       void loadConversations();
     });
     const connection = manageRealtime({
@@ -352,7 +421,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       retryInbox.current = () => undefined;
       retryConnection.current = () => undefined;
     };
-  }, [addConversation, addMessages, checkSession, invalidate, removeHidden, userId]);
+  }, [addConversation, addMessages, checkSession, clearUnread, invalidate, membershipChanged, observeUnread, removeHidden, updateReaction, userId]);
 
   useEffect(() => {
     if (!selectedId || workspace !== "chats") return;
@@ -373,8 +442,9 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           if (result && !result.ok) throw new ApiError(503, "temporarily_unavailable");
         }
         if (!current()) return;
+        const previousCursor = syncCursors.current.get(id);
         await syncTimeline({
-          conversationId: id, cursor: syncCursors.current.get(id), signal, request: api,
+          conversationId: id, cursor: previousCursor, signal, request: api,
           onPage: page => {
             if (!current()) return;
             addMessages(id, page.messages);
@@ -387,10 +457,16 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             syncCursors.current.set(id, changes.cursor);
           },
         });
+        if (current() && socket?.connected && previousCursor !== undefined) {
+          // Reaction mutations are broadcast without creating an incremental sync change.
+          const recent = await api<MessagePage>(`conversations/${id}/messages?limit=50`, { signal }).catch(() => null);
+          if (current() && recent) addMessages(id, recent.messages);
+        }
         if (current()) setHistory(value => ({ ...value, [id]: "ready" }));
       } catch (error) {
         if (!current()) return;
         if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+          invalidateQueue(id);
           syncCursors.current.delete(id);
           setTimelines(value => ({ ...value, [id]: [] }));
           setOlderCursors(value => ({ ...value, [id]: null }));
@@ -402,7 +478,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     }
     void refreshHistory();
     return () => controller.abort();
-  }, [addMessages, connectionVersion, currentRevision, historyRetry, removeHidden, selectedId, workspace]);
+  }, [addMessages, connectionVersion, currentRevision, historyRetry, invalidateQueue, removeHidden, selectedId, workspace]);
 
   useEffect(() => {
     if (!socketOnline) return;
@@ -425,8 +501,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             },
             onChanges: changes => {
               if (!current()) return;
+              const knownPosition = observedPositions.current.get(id) ?? "";
               removeHidden(id, changes.removedMessageIds);
               addMessages(id, changes.messages);
+              observeUnread(id, changes.messages.filter(message => comparePosition(message.position, knownPosition) > 0));
               syncCursors.current.set(id, changes.cursor);
             },
           });
@@ -437,12 +515,29 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     }
     void catchUp();
     return () => controller.abort();
-  }, [addMessages, connectionVersion, currentRevision, invalidate, removeHidden, selectedId, socketOnline, workspace]);
+  }, [addMessages, connectionVersion, currentRevision, invalidate, observeUnread, removeHidden, selectedId, socketOnline, workspace]);
+
+  useEffect(() => {
+    if (!socketOnline) return;
+    const timer = setTimeout(() => {
+      for (const [id, rows] of Object.entries(timelines)) {
+        if (!knownConversations.current.has(id)) continue;
+        const message = rows.findLast(item => item.senderId !== userId && !item.deletedAt);
+        if (!message || deliveryAttempts.current.get(id) === message.id) continue;
+        deliveryAttempts.current.set(id, message.id);
+        void api(`conversations/${id}/delivered`, { method: "POST", body: JSON.stringify({ messageId: message.id }) })
+          .catch(() => {
+            if (deliveryAttempts.current.get(id) === message.id) deliveryAttempts.current.delete(id);
+          });
+      }
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [socketOnline, timelines, userId]);
 
   const newestMessageId = messages.at(-1)?.id;
   const pendingCount = Object.values(outbox).filter(entry => entry.conversationId === selectedId).length;
   useEffect(() => {
-    if (!userId || !selectedId || !newestMessageId || workspace !== "chats" ||
+    if (!userId || !selectedId || !newestMessageId || workspace !== "chats" || awayFromTail ||
         (!mobileChatOpen && window.matchMedia("(max-width: 760px)").matches)) return;
     const markRead = () => {
       if (document.visibilityState !== "visible") return;
@@ -451,7 +546,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     markRead();
     document.addEventListener("visibilitychange", markRead);
     return () => document.removeEventListener("visibilitychange", markRead);
-  }, [mobileChatOpen, newestMessageId, selectedId, userId, workspace]);
+  }, [awayFromTail, mobileChatOpen, newestMessageId, selectedId, userId, workspace]);
 
   useEffect(() => {
     setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setMessageAction(null);
@@ -530,47 +625,26 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     finally { setWorking(false); }
   }
 
-  async function transmit(attempt: MessageAttempt) {
-    const { conversationId, clientMessageId, content, replyToMessageId, file } = attempt;
-    if (!scope.current || sending.current.has(clientMessageId)) return;
-    const revision = currentRevision(conversationId);
-    const current = () => scope.current && currentRevision(conversationId) === revision;
-    sending.current.add(clientMessageId);
-    try {
-      const message = await sendAttempt(attempt, () => file
-        ? api<PublicMessage>(`conversations/${conversationId}/attachments`, {
-          method: "POST", body: file,
-          headers: { "Content-Type": file.type, "X-File-Name": encodeURIComponent(file.name),
-            "X-Client-Message-Id": clientMessageId, ...(replyToMessageId ? { "X-Reply-To-Message-Id": replyToMessageId } : {}) },
-        })
-        : api<PublicMessage>(`conversations/${conversationId}/messages`, {
-          method: "POST", body: JSON.stringify({ clientMessageId, content, replyToMessageId }),
-        }), entry => {
-        if (!current()) return;
-        setOutbox(value => entry.status !== "pending" && !value[clientMessageId]
-          ? value : { ...value, [clientMessageId]: entry });
-      });
-      if (current()) addMessages(conversationId, [message]);
-    } catch (error) {
-      if (current()) setNotice(error instanceof Error ? authError(error.message) : "Message couldn't be sent.");
-    } finally { sending.current.delete(clientMessageId); }
-  }
-
-  function sendMessage(event: FormEvent<HTMLFormElement>) {
+  async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedId || working) return;
     const file = chosenFiles[selectedId];
-    if (file) {
-      removeChosenFile(selectedId);
-      uploadFile(file);
+    if (file && !supportedAttachmentTypes.has(file.type)) {
+      setNotice("That file type isn't supported yet.");
       return;
     }
-    if (!draft.trim()) return;
-    const conversationId = selectedId;
-    const attempt = createMessageAttempt({ conversationId, content: draft.trim(), replyToMessageId: replyTarget?.id });
-    setDrafts(value => ({ ...value, [conversationId]: "" }));
-    setReplyTarget(null);
-    void transmit(attempt);
+    if (!file && (!draftRecord || !draft.trim())) return;
+    try {
+      const added = await queue.enqueue(createMessageAttempt({
+        conversationId: selectedId, content: file ? "" : draft.trim(), file, replyToMessageId: replyTarget?.id,
+      }), file ? undefined : draftRecord?.version);
+      if (!added) { setNotice("The send queue is full. Retry or discard a queued message."); return; }
+      if (file) removeChosenFile(selectedId);
+      signals.stopTyping();
+      setReplyTarget(null);
+    } catch {
+      if (scope.current) setNotice("Couldn't queue this send. Your draft is still available.");
+    }
   }
 
   function removeChosenFile(conversationId: string) {
@@ -581,18 +655,11 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     });
   }
 
-  function uploadFile(file: File) {
-    if (fileRef.current) fileRef.current.value = "";
-    if (!selectedId || working) return;
-    const supported = new Set(["image/jpeg", "image/png", "image/webp", "video/mp4", "audio/mpeg", "audio/wav", "application/pdf"]);
-    if (!supported.has(file.type)) { setNotice("That file type isn't supported yet."); return; }
-    setReplyTarget(null);
-    void transmit(createMessageAttempt({ conversationId: selectedId, content: "", file, replyToMessageId: replyTarget?.id }));
-  }
-
   async function logout(everywhere: boolean) {
     const response = await withSessionLock(() => fetch(everywhere ? "/api/session?all=1" : "/api/session", { method: "DELETE" }));
     if (!response.ok) throw new Error("sign_out_failed");
+    queue.clear();
+    announceBrowserSessionChange();
     socketRef.current?.disconnect();
     clearAccount();
   }
@@ -703,7 +770,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   function selectConversation(conversationId: string) {
     if (selectedId === conversationId) setConnectionVersion(version => version + 1);
     setSelectedId(conversationId);
-    setUnread(current => ({ ...current, [conversationId]: 0 }));
+    clearUnread(conversationId);
     navigate("chats", conversationId);
   }
 
@@ -715,7 +782,11 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const callConversation = call.view && conversations.find(row => row.id === call.view?.conversationId);
   const callName = callConversation ? conversationName(callConversation, user.id) : "Chat contact";
   const closedChat = historyState === "denied" || selected?.type === "direct" && selected.participants.length < 2;
-  const pendingMessages = Object.values(outbox).filter(entry => entry.conversationId === selectedId && entry.status !== "sent");
+  const pendingMessages = Object.values(outbox).filter(entry => entry.conversationId === selectedId)
+    .sort((a, b) => a.at - b.at);
+  const actionMessage = messages.find(message => message.id === messageAction?.id);
+  const typingMembers = selected?.participants.filter(person => signals.typing.includes(person.id)) ?? [];
+  const draftQueued = !!draftRecord && pendingMessages.some(entry => entry.draftVersion === draftRecord.version);
   const attachmentDraft = selectedId ? chosenFiles[selectedId] : undefined;
   const connectionText = connectionLabel[connectionState];
   const canRetryConnection = connectionState === "offline" || connectionState === "unavailable";
@@ -765,7 +836,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           const latest = timelines[conversation.id]?.at(-1);
           const preview = latest?.deletedAt ? "Message deleted" : latest?.content || latest?.attachment?.fileName ||
             (conversation.type === "group" ? "Group conversation" : "Start a conversation");
-          const localDraft = drafts[conversation.id]?.trim();
+          const localDraft = drafts[conversation.id]?.content.trim();
           const peer = conversation.type === "direct" ? conversation.participants.find(person => person.id !== user.id) : undefined;
           return <div role="listitem" key={conversation.id}><button className={`conversation-row ${selectedId === conversation.id ? "selected" : ""}`} type="button"
             aria-current={selectedId === conversation.id ? "true" : undefined} onClick={() => selectConversation(conversation.id)}>
@@ -794,12 +865,15 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         contactName={id => { const chat = conversations.find(row => row.id === id); return chat && chat.participants.length > 1 ? conversationName(chat, user.id) : undefined; }}
         onOpenChat={selectConversation} onCall={(id, kind) => void call.start(id, kind)} />
       : workspace === "settings" ? <ChatSettings user={user} compact={compact} onDensityChange={changeDensity} onSave={saveProfile} onSignOut={logout}
-        onDeleted={() => clearAccount("Your account was deleted.")} onPasswordChanged={() => clearAccount("Password changed. Sign in again to continue.")} />
+        onDeleted={() => { queue.clear(); announceBrowserSessionChange(); clearAccount("Your account was deleted."); }}
+        onPasswordChanged={() => { announceBrowserSessionChange(); clearAccount("Password changed. Sign in again to continue."); }} />
       : selected ? <>
         <header className="chat-header">
           <button className="icon-button mobile-back" type="button" aria-label="Back to chats" onClick={() => { navigate("chats"); requestAnimationFrame(() => document.getElementById("inbox-content")?.focus()); }}><Icon name="back" /></button>
           <Avatar name={conversationName(selected, user.id)} size="md" />
-          <div className="chat-heading"><h2>{conversationName(selected, user.id)}</h2><span>{conversationSubtitle(selected, user.id)}</span></div>
+          <div className="chat-heading"><h2>{conversationName(selected, user.id)}</h2>
+            <span className={typingMembers.length ? "is-typing" : undefined} aria-live="polite">{typingMembers.length ? typingMembers.length > 1 ? `${typingMembers.length} people typing…` : `${typingMembers[0].displayName} is typing…` : conversationSubtitle(selected, user.id)}</span>
+          </div>
           <div className="header-tools">
             {selected.type === "direct" && !closedChat && <>
               <button className="icon-button chat-tool" type="button" aria-label="Voice call" title="Voice call" disabled={!socketOnline || !!call.view} onClick={() => void call.start(selected.id, "voice")}><Icon name="phone" /></button>
@@ -837,21 +911,27 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           {!messages.length && !pendingMessages.length && historyState === "ready" && <div className="chat-date"><span>No messages yet</span></div>}
           {(messages.length > 0 || pendingMessages.length > 0) && <div className="message-spacer" aria-hidden="true" />}
           <TimelineMessages messages={messages} conversation={selected} userId={user.id} checkedIds={selectedMessages}
-            selecting={selecting} working={working} onToggle={toggleMessage} onActions={setMessageAction} />
-          {pendingMessages.map(entry => <article className="message-line mine" key={entry.clientMessageId}>
+            selecting={selecting} working={working} reads={signals.reads} deliveries={signals.deliveries} onToggle={toggleMessage} onActions={setMessageAction} />
+          {pendingMessages.map(entry => {
+            const missing = !!entry.fileName && !queue.attachment(entry.clientMessageId);
+            const sending = entry.status === "sending" && !missing;
+            const failed = entry.status === "failed" || missing;
+            return <article className="message-line mine" key={entry.clientMessageId}>
             <div className="message-stack"><div className="message-bubble">
-              <p>{entry.file?.name ?? entry.content}</p>
-              <span className={`message-time${entry.status === "failed" ? " failed" : ""}`} role="status">
-                {entry.status === "failed" ? entry.file ? "Attachment send failed" : "Send failed" : entry.file ? "Sending attachment…" : "Sending…"}
+              <p>{entry.fileName ?? entry.content}</p>
+              <span className={`message-time${failed ? " failed" : ""}`} role="status">
+                {missing ? "Attachment unavailable in this tab" : entry.blocked ? "Conversation unavailable" :
+                  entry.status === "failed" ? entry.fileName ? "Attachment send failed" : "Send failed" :
+                    sending ? entry.fileName ? "Sending attachment…" : "Sending…" : "Queued"}
               </span>
+              {missing && <small>Choose the file again to send a new attachment.</small>}
+              {entry.permanent && !entry.blocked && entry.error && <small>{authError(entry.error)}</small>}
             </div>
-            {entry.status === "failed" && !closedChat && <div className="outbox-actions">
-              <button type="button" className="quiet-button" onClick={() => void transmit(entry)}>Retry send</button>
-              <button type="button" className="quiet-button" onClick={() => setOutbox(value => {
-                const next = { ...value }; delete next[entry.clientMessageId]; return next;
-              })}>Dismiss failed send</button>
+            {!sending && !closedChat && <div className="outbox-actions">
+              {(entry.status === "failed" || entry.error) && !missing && !entry.permanent && <button type="button" className="quiet-button" onClick={() => queue.retry(entry.clientMessageId)}>Retry send</button>}
+              <button type="button" className="quiet-button" onClick={() => queue.discard(entry.clientMessageId)}>{failed ? "Dismiss failed send" : "Cancel queued send"}</button>
             </div>}</div>
-          </article>)}
+          </article>; })}
           <div ref={bottomRef} />
         </div>{awayFromTail && <button className="quiet-button jump-latest" type="button" onClick={() => {
           followTail.current = true;
@@ -860,6 +940,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           scrollRef.current?.focus({ preventScroll: true });
         }}><Icon name="down" size={16} /> Latest messages</button>}</div>
         {closedChat ? <p className="chat-closed">This chat is read-only.</p> : <form className="composer" onSubmit={sendMessage}>
+          {queue.volatile && <div className="composer-storage" role="status">Browser storage is unavailable. Drafts and queued sends may be lost when this tab closes.</div>}
           {replyTarget && <div className="composer-reply"><div><strong>Replying to {replyTarget.senderId === user.id ? "yourself" : selected.participants.find(person => person.id === replyTarget.senderId)?.displayName ?? "a message"}</strong><span>{replyTarget.content || replyTarget.attachment?.fileName || "Message"}</span></div>
             <button className="icon-button" type="button" aria-label="Cancel reply" onClick={() => setReplyTarget(null)}><Icon name="close" size={17} /></button></div>}
           {attachmentDraft && <div className="composer-attachment" role="group" aria-label="Attachment preview"><Icon name="paperclip" size={16} />
@@ -875,8 +956,11 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           }} />
           <div className="composer-controls">
             <button className="icon-button attach-button" type="button" aria-label="Attach a file" title="Attach a file" disabled={working} onClick={() => fileRef.current?.click()}><Icon name="paperclip" /></button>
-            <textarea ref={composerRef} value={draft} onChange={event => { const value = event.target.value; setDrafts(current => ({ ...current, [selected.id]: value })); }} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
-            <button className="send-button" type="submit" aria-label={attachmentDraft ? "Send attachment" : "Send message"} title={attachmentDraft ? "Send attachment" : "Send message"} disabled={(!draft.trim() && !attachmentDraft) || working}><Icon name="send" size={18} /></button>
+            <textarea ref={composerRef} value={draft} onChange={event => {
+              queue.writeDraft(selected.id, event.target.value);
+              signals.sendTyping(event.target.value);
+            }} onBlur={signals.stopTyping} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
+            <button className="send-button" type="submit" aria-label={attachmentDraft ? "Send attachment" : "Send message"} title={attachmentDraft ? "Send attachment" : "Send message"} disabled={(!attachmentDraft && (!draft.trim() || draftQueued)) || working}><Icon name="send" size={18} /></button>
           </div>
           <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>
         </form>}
@@ -889,11 +973,32 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     {notice && <div className="app-toast" role="status"><span>{notice}</span><button className="icon-button" type="button" aria-label="Dismiss message" onClick={() => setNotice("")}><Icon name="close" size={16} /></button></div>}
     {call.view && <CallPanel key={call.view.callId} call={call.view} name={callName} onAccept={() => void call.accept()} onEnd={call.end} />}
     {detailsOpen && selected && <ConversationDetails conversation={selected} userId={user.id} onClose={() => setDetailsOpen(false)}
-      onUpdated={addConversation} onLeft={() => { setDetailsOpen(false); setConversations(current => current.filter(item => item.id !== selected.id)); setSelectedId(null); navigate("chats"); }} />}
+      membershipVersion={`${membershipVersions[selected.id] ?? 0}:${connectionVersion}`} messages={messages}
+      hasOlder={!!olderCursors[selected.id]} olderLoading={olderLoading} onLoadOlder={loadOlder} historyLoading={historyLoading}
+      onUpdated={addConversation} onLeft={() => {
+        invalidate(selected.id); knownConversations.current.delete(selected.id);
+        setDetailsOpen(false); setConversations(current => current.filter(item => item.id !== selected.id)); setSelectedId(null); navigate("chats");
+      }} />}
     {storiesOpen && <StoriesDialog userId={user.id} onClose={() => setStoriesOpen(false)} />}
     {invitation !== null && <InvitationDialog initialToken={invitation} onClose={() => { setInvitation(null); navigate("chats"); }}
       onJoined={chat => { addConversation(chat); setInvitation(null); selectConversation(chat.id); }} />}
     {messageAction && <ChatDialog title="Message actions" onClose={() => setMessageAction(null)}>
+      {!closedChat && actionMessage && !actionMessage.deletedAt && <div className="reaction-picker" role="group" aria-label="Reactions">
+        {commonReactions.map(([emoji, label]) => {
+          const active = actionMessage.reactions?.some(item => item.emoji === emoji && item.reactedByMe) ?? false;
+          return <button className="quiet-button" key={emoji} type="button" aria-label={label} aria-pressed={active} disabled={working}
+            onClick={async () => {
+              setWorking(true);
+              try {
+                const result = await api<MessageReactionEvent>(`conversations/${actionMessage.conversationId}/messages/${actionMessage.id}/reactions`, {
+                  method: active ? "DELETE" : "POST", body: JSON.stringify({ emoji }),
+                });
+                updateReaction(result);
+              } catch { setNotice("Couldn't update your reaction. Try again."); }
+              finally { setWorking(false); }
+            }}>{emoji}</button>;
+        })}
+      </div>}
       <div className="action-stack">
         {!closedChat && <button className="quiet-button" type="button" onClick={() => chooseReply(messageAction)}><Icon name="reply" size={17} /> Reply</button>}
         <button className="quiet-button" type="button" onClick={() => openForward([messageAction])}><Icon name="forward" size={17} /> Forward</button>

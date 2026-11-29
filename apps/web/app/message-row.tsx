@@ -1,7 +1,9 @@
 "use client";
 
 import { Fragment, memo } from "react";
-import type { ConversationSummary, PublicMessage } from "@messaging/contracts";
+import type { ConversationReadCursorView, ConversationSummary, DeliveryCursor, PublicMessage } from "@messaging/contracts";
+import { receiptLabel } from "../lib/conversation-signals";
+import { attachmentUrl } from "./conversation-media";
 import { Avatar, Icon } from "./ui";
 
 const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -16,17 +18,21 @@ function formatBytes(size: number) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export const TimelineMessages = memo(function TimelineMessages({ messages, conversation, userId, checkedIds, selecting, working, onToggle, onActions }: {
+export const TimelineMessages = memo(function TimelineMessages({ messages, conversation, userId, checkedIds, selecting, working, reads, deliveries, onToggle, onActions }: {
   messages: PublicMessage[];
   conversation: ConversationSummary;
   userId: string;
   checkedIds: string[];
   selecting: boolean;
   working: boolean;
+  reads: ConversationReadCursorView[];
+  deliveries: DeliveryCursor[];
   onToggle: (id: string) => void;
   onActions: (message: PublicMessage) => void;
 }) {
   const participants = new Map(conversation.participants.map(person => [person.id, person.displayName]));
+  const peers = [...participants.keys()].filter(id => id !== userId);
+  const positions = new Map(messages.map(message => [message.id, message.position]));
   const checked = new Set(checkedIds);
   let previousDay = "";
   return messages.map((message, index) => {
@@ -40,6 +46,7 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
     return <Fragment key={message.id}>
       {newDay && <div className="chat-date"><span>{day}</span></div>}
       <MessageRow message={message} mine={message.senderId === userId} author={participants.get(message.senderId) ?? "Deleted account"}
+        receipt={message.senderId === userId ? receiptLabel(message, positions, reads, deliveries, peers, conversation.type === "group") : "Sent"}
         group={conversation.type === "group"} grouped={grouped} selecting={selecting} checked={checked.has(message.id)}
         working={working} replyAuthor={replySender === userId ? "You" : participants.get(replySender ?? "") ?? "Message"}
         onToggle={() => onToggle(message.id)} onActions={() => onActions(message)} />
@@ -47,7 +54,7 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
   });
 });
 
-function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, onToggle, onActions }: {
+function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, receipt, onToggle, onActions }: {
   message: PublicMessage;
   mine: boolean;
   author: string;
@@ -57,11 +64,12 @@ function MessageRow({ message, mine, author, group, grouped, selecting, checked,
   checked: boolean;
   working: boolean;
   replyAuthor: string;
+  receipt: string;
   onToggle: () => void;
   onActions: () => void;
 }) {
   const attachment = !message.deletedAt ? message.attachment : null;
-  const download = attachment ? `/api/backend${attachment.downloadPath.replace(/^\/v1/, "")}` : undefined;
+  const download = attachment ? attachmentUrl(attachment) : undefined;
   const time = timeLabel(message.createdAt);
   return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}${grouped ? " is-grouped" : ""}`}>
     {selecting && !message.deletedAt && <label className="message-checkbox"><input type="checkbox" checked={checked} onChange={onToggle} aria-label={`Select message at ${time}`} /></label>}
@@ -84,7 +92,7 @@ function MessageRow({ message, mine, author, group, grouped, selecting, checked,
         {!message.deletedAt && message.reactions?.length > 0 && <ul className="message-reactions" aria-label="Reactions">
           {message.reactions.map(({ emoji, count, reactedByMe }) => <li key={emoji} aria-label={`${emoji}, ${count}${reactedByMe ? ", including you" : ""}`}>{emoji} {count}</li>)}
         </ul>}
-        <span className="message-time">{message.editedAt && !message.deletedAt && <span>Edited</span>}<time dateTime={message.createdAt}>{time}</time>{mine && <span className="message-check" role="img" aria-label="Sent">✓</span>}</span>
+        <span className="message-time">{message.editedAt && !message.deletedAt && <span>Edited</span>}<time dateTime={message.createdAt}>{time}</time>{mine && <span className="message-check" role="img" title={receipt} aria-label={receipt}>{receipt === "Sent" ? "✓" : receipt}</span>}</span>
       </div>
     </div>
   </article>;
