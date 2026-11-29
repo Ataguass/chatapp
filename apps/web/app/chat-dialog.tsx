@@ -2,10 +2,11 @@
 
 import { useEffect, useId, useRef, type ReactNode } from "react";
 
-export function ChatDialog({ title, onClose, children }: {
+export function ChatDialog({ title, onClose, children, presentation = "modal" }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  presentation?: "modal" | "details";
 }) {
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -24,7 +25,7 @@ export function ChatDialog({ title, onClose, children }: {
     };
   }, []);
 
-  return <dialog ref={dialog} className="chat-dialog" aria-labelledby={titleId}
+  return <dialog ref={dialog} className={`chat-dialog${presentation === "details" ? " chat-dialog-details" : ""}`} aria-labelledby={titleId}
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="chat-dialog-header">
       <h2 id={titleId}>{title}</h2>

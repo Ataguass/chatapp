@@ -10,6 +10,7 @@
     "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/unit/*.test.ts",
     "test:integration": "node test/support/run-local.mjs integration",
     "test:browser": "node test/support/run-local.mjs browser",
+    "test:design": "node test/support/run-local.mjs design",
     "test": "pnpm run test:unit && node test/support/run-local.mjs"
   },
   "dependencies": {

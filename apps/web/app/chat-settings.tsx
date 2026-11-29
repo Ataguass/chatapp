@@ -6,11 +6,12 @@ import { api } from "../lib/client-api";
 import { ChatDialog } from "./chat-dialog";
 import { AccountSecurity } from "./account-security";
 import { Avatar, Icon } from "./ui";
+import { ThemePicker } from "./appearance";
 
-type Section = "Profile" | "Privacy" | "Notifications" | "Devices";
+type Section = "Profile" | "Appearance" | "Privacy" | "Notifications" | "Devices";
 type BlockPage = { users: PublicUser[]; nextCursor: string | null };
 export type ProfileFields = { displayName: string; bio: string | null; avatarUrl: string | null };
-const sections: Section[] = ["Profile", "Privacy", "Notifications", "Devices"];
+const sections: Section[] = ["Profile", "Appearance", "Privacy", "Notifications", "Devices"];
 
 export function ChatSettings({ user, compact, onDensityChange, onSave, onSignOut, onDeleted, onPasswordChanged }: {
   user: PublicUser;
@@ -37,7 +38,7 @@ export function ChatSettings({ user, compact, onDensityChange, onSave, onSignOut
   const [confirmSignOut, setConfirmSignOut] = useState(false);
 
   useEffect(() => {
-    if (section === "Profile") return;
+    if (section === "Profile" || section === "Appearance") return;
     const controller = new AbortController();
     const { signal } = controller;
     setLoading(true);
@@ -87,8 +88,12 @@ export function ChatSettings({ user, compact, onDensityChange, onSave, onSignOut
           <button className="primary-button" disabled={busy || !displayName.trim()}>{busy ? "Saving…" : "Save profile"}</button>
         </form>
       </div>
-      <div className="workspace-card workspace-settings-card"><h2>Appearance</h2><label className="account-toggle"><input type="checkbox" checked={compact} onChange={event => onDensityChange(event.target.checked)} /> Compact messages</label></div>
     </>}
+    {section === "Appearance" && <section className="workspace-card workspace-settings-card appearance-card" aria-label="Appearance">
+      <h2>Appearance</h2><p className="field-hint">These preferences apply to this browser.</p>
+      <ThemePicker />
+      <label className="account-toggle"><input type="checkbox" checked={compact} onChange={event => onDensityChange(event.target.checked)} /> Compact messages</label>
+    </section>}
     {section === "Privacy" && <>
       <section className="workspace-card workspace-settings-card" aria-label="Blocked accounts" aria-busy={loading}>
         <h2>Blocked accounts</h2>

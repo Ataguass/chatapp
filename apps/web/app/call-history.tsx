@@ -3,15 +3,16 @@
 import { useEffect, useState } from "react";
 import type { CallKind, DirectCallRecord } from "@messaging/contracts";
 import { api } from "../lib/client-api";
-import { Avatar, Icon } from "./ui";
+import { Avatar, Icon, SkeletonList } from "./ui";
 
 type CallPage = { calls: DirectCallRecord[]; nextCursor: string | null };
 
-export function CallHistory({ userId, contactName, online, calling, onOpenChat, onCall }: {
+export function CallHistory({ userId, contactName, online, calling, historyVersion, onOpenChat, onCall }: {
   userId: string;
   contactName: (id: string) => string | undefined;
   online: boolean;
   calling: boolean;
+  historyVersion: number;
   onOpenChat: (id: string) => void;
   onCall: (id: string, kind: CallKind) => void;
 }) {
@@ -32,7 +33,7 @@ export function CallHistory({ userId, contactName, online, calling, onOpenChat, 
       if (!signal.aborted) setError("Call history couldn't load.");
     }).finally(() => { if (!signal.aborted) setBusy(false); });
     return () => controller.abort();
-  }, [calling, refresh, userId]);
+  }, [calling, historyVersion, refresh, userId]);
 
   async function loadMore() {
     if (!cursor || busy) return;
@@ -54,10 +55,11 @@ export function CallHistory({ userId, contactName, online, calling, onOpenChat, 
       <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>All calls</button>
       <button type="button" aria-pressed={filter === "missed"} onClick={() => setFilter("missed")}>Missed</button>
     </div>
-    {error && <p className="workspace-feedback" role="alert">{error} <button className="text-button" type="button" onClick={() => setRefresh(value => value + 1)}>Try again</button></p>}
+    {error && <p className="workspace-feedback is-error" role="alert">{error} <button className="text-button" type="button" onClick={() => setRefresh(value => value + 1)}>Try again</button></p>}
     <section className="workspace-card call-records" aria-label="Call history" aria-busy={busy}>
-      {!filtered.length && <div className="workspace-empty"><Icon name="history" size={28} /><strong>{busy ? "Loading calls…" : filter === "missed" ? "No missed calls" : "No calls yet"}</strong>
-        {!busy && filter === "all" && <p>Open a direct chat to start a voice or video call.</p>}</div>}
+      {!filtered.length && busy && <SkeletonList label="Loading calls…" />}
+      {!filtered.length && !busy && !error && <div className="workspace-empty"><Icon name="history" size={28} /><strong>{filter === "missed" ? "No missed calls" : "No calls yet"}</strong>
+        {filter === "all" && <p>Open a direct chat to start a voice or video call.</p>}</div>}
       {filtered.map(row => {
         const name = contactName(row.conversationId);
         const status = missed(row) ? "Missed" : !row.endedAt ? row.acceptedAt ? "In progress" : "Ringing" :

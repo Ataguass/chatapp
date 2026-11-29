@@ -11,7 +11,9 @@ import { StoriesDialog } from "./stories";
 import { CallPanel, useDirectCall } from "./direct-call";
 import { mergeMessages } from "../lib/message-history";
 import { api } from "../lib/client-api";
-import { Avatar, Icon } from "./ui";
+import { Avatar, Icon, SkeletonList } from "./ui";
+import { ThemePicker } from "./appearance";
+import { timeLabel, TimelineMessages } from "./message-row";
 import { AuthScreen } from "./auth-screen";
 import { authError } from "../lib/user-errors";
 import { ApiError } from "../lib/http-error";
@@ -42,10 +44,6 @@ function conversationSubtitle(conversation: ConversationSummary, userId: string)
   return peer ? `@${peer.username}` : "Read-only conversation";
 }
 
-function timeLabel(value: string) {
-  return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(value));
-}
-
 export default function Home() {
   const session = useSession();
   if (session.status === "checking") return <main className="boot-screen" role="status">
@@ -74,6 +72,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const [outbox, setOutbox] = useState<Record<string, OutboxEntry>>({});
   const sending = useRef(new Set<string>());
   const [sidebarQuery, setSidebarQuery] = useState("");
+  const [filter, setFilter] = useState<"all" | "groups">("all");
   const [modal, setModal] = useState<ModalMode>(null);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [working, setWorking] = useState(false);
@@ -105,6 +104,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const [invitation, setInvitation] = useState<string | null>(null);
   const [olderCursors, setOlderCursors] = useState<Record<string, string | null>>({});
   const [olderLoading, setOlderLoading] = useState(false);
+  const [awayFromTail, setAwayFromTail] = useState(false);
+  const [chosenFiles, setChosenFiles] = useState<Record<string, File>>({});
   const socketRef = useRef<Socket | null>(null);
   const syncCursors = useRef(new Map<string, string>());
   const hiddenMessages = useRef(new Map<string, Set<string>>());
@@ -172,10 +173,12 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   }, []);
 
   const selected = conversations.find(item => item.id === selectedId) ?? null;
-  const visibleConversations = useMemo(() => conversations.filter(conversation =>
-    conversationName(conversation, user?.id ?? "").toLowerCase().includes(sidebarQuery.trim().toLowerCase()) ||
-    conversationSubtitle(conversation, user?.id ?? "").toLowerCase().includes(sidebarQuery.trim().toLowerCase()),
-  ), [conversations, sidebarQuery, user?.id]);
+  const visibleConversations = useMemo(() => {
+    const query = sidebarQuery.trim().toLowerCase();
+    return conversations.filter(conversation => (filter === "all" || conversation.type === "group") &&
+      (conversationName(conversation, user.id).toLowerCase().includes(query) ||
+       conversationSubtitle(conversation, user.id).toLowerCase().includes(query)));
+  }, [conversations, filter, sidebarQuery, user.id]);
 
   const addConversation = useCallback((conversation: ConversationSummary) => {
     knownConversations.current.add(conversation.id);
@@ -454,6 +457,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     setSelecting(false); setSelectedMessages([]); setDeleteTargets([]); setMessageAction(null);
     setReplyTarget(null); setForwardTargets([]); setEditTarget(null); setDetailsOpen(false);
     followTail.current = true;
+    setAwayFromTail(false);
   }, [selectedId, userId]);
 
   useLayoutEffect(() => {
@@ -554,12 +558,27 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
 
   function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedId || !draft.trim() || working) return;
+    if (!selectedId || working) return;
+    const file = chosenFiles[selectedId];
+    if (file) {
+      removeChosenFile(selectedId);
+      uploadFile(file);
+      return;
+    }
+    if (!draft.trim()) return;
     const conversationId = selectedId;
     const attempt = createMessageAttempt({ conversationId, content: draft.trim(), replyToMessageId: replyTarget?.id });
     setDrafts(value => ({ ...value, [conversationId]: "" }));
     setReplyTarget(null);
     void transmit(attempt);
+  }
+
+  function removeChosenFile(conversationId: string) {
+    setChosenFiles(current => {
+      const next = { ...current };
+      delete next[conversationId];
+      return next;
+    });
   }
 
   function uploadFile(file: File) {
@@ -583,10 +602,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     if (scope.current) onProfile(profile);
   }
 
-  function toggleMessage(id: string) {
+  const toggleMessage = useCallback((id: string) => {
     setSelectedMessages(current => current.includes(id) ? current.filter(value => value !== id) :
       current.length >= 100 ? current : [...current, id]);
-  }
+  }, []);
 
   const pickedMessages = messages.filter(message => selectedMessages.includes(message.id) && !message.deletedAt);
 
@@ -697,6 +716,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const callName = callConversation ? conversationName(callConversation, user.id) : "Chat contact";
   const closedChat = historyState === "denied" || selected?.type === "direct" && selected.participants.length < 2;
   const pendingMessages = Object.values(outbox).filter(entry => entry.conversationId === selectedId && entry.status !== "sent");
+  const attachmentDraft = selectedId ? chosenFiles[selectedId] : undefined;
   const connectionText = connectionLabel[connectionState];
   const canRetryConnection = connectionState === "offline" || connectionState === "unavailable";
 
@@ -714,8 +734,14 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           aria-current={workspace === item.view ? "page" : undefined} onClick={event => {
             event.preventDefault(); navigate(item.view);
           }}><Icon name={item.icon} size={21} /><span>{item.label}</span></a>)}
+        <button className="workspace-nav-link" type="button" aria-haspopup="dialog" onClick={() => setStoriesOpen(true)}>
+          <Icon name="story" size={21} /><span>Stories</span>
+        </button>
       </nav>
-      <button className="icon-button rail-profile" type="button" aria-label="Open profile settings" title="Open profile settings" onClick={() => navigate("settings")}><Avatar name={user.displayName} src={user.avatarUrl} size="sm" /></button>
+      <div className="rail-utility">
+        <ThemePicker compact />
+        <button className="icon-button rail-profile" type="button" aria-label="Open profile settings" title="Open profile settings" onClick={() => navigate("settings")}><Avatar name={user.displayName} src={user.avatarUrl} size="sm" /></button>
+      </div>
     </div>
     {workspace === "chats" && <aside className="chat-sidebar" id="inbox-content" tabIndex={-1} aria-label="Chats">
       <div className="sidebar-top">
@@ -727,8 +753,11 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       </div>
       <div className="inbox-tabs">
         <button type="button" onClick={() => setModal("group")}><Icon name="users" size={17} /> New group</button>
-        <button type="button" onClick={() => setStoriesOpen(true)}><Icon name="story" size={17} /> Stories</button>
         <button type="button" onClick={() => setInvitation("")}>Join group</button>
+      </div>
+      <div className="inbox-filters" aria-label="Filter conversations">
+        <button className="quiet-button" type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>All chats</button>
+        <button className="quiet-button" type="button" aria-pressed={filter === "groups"} onClick={() => setFilter("groups")}>Groups</button>
       </div>
       <div className="conversation-list" role="list" aria-label="Conversations">
         {visibleConversations.map(conversation => {
@@ -736,24 +765,32 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           const latest = timelines[conversation.id]?.at(-1);
           const preview = latest?.deletedAt ? "Message deleted" : latest?.content || latest?.attachment?.fileName ||
             (conversation.type === "group" ? "Group conversation" : "Start a conversation");
+          const localDraft = drafts[conversation.id]?.trim();
+          const peer = conversation.type === "direct" ? conversation.participants.find(person => person.id !== user.id) : undefined;
           return <div role="listitem" key={conversation.id}><button className={`conversation-row ${selectedId === conversation.id ? "selected" : ""}`} type="button"
             aria-current={selectedId === conversation.id ? "true" : undefined} onClick={() => selectConversation(conversation.id)}>
-            <Avatar name={name} size="lg" />
-            <span className="conversation-copy"><span className="conversation-title">{name}</span><span className="conversation-preview">{preview}</span></span>
+            <Avatar name={name} src={peer?.avatarUrl} size="lg" />
+            <span className="conversation-copy"><span className="conversation-title">{name}</span><span className={`conversation-preview${localDraft ? " is-draft" : ""}`}>{localDraft ? `Draft · ${localDraft}` : preview}</span></span>
             <span className="conversation-meta">{latest && <time dateTime={latest.createdAt}>{timeLabel(latest.createdAt)}</time>}{unread[conversation.id] ? <b className="unread-count" aria-label={`${unread[conversation.id]} unread`}>{unread[conversation.id]}</b> : null}</span>
           </button></div>;
         })}
-        {!visibleConversations.length && inboxState === "loading" && <div className="empty-list" role="status">Loading conversations…</div>}
+        {!visibleConversations.length && inboxState === "loading" && <SkeletonList label="Loading conversations…" />}
         {inboxState === "failed" && <div className="empty-list" role="status"><strong>Conversations couldn't load.</strong><button type="button" className="text-button" onClick={() => retryInbox.current()}>Retry conversations</button></div>}
-        {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name="search" size={22} /></span><strong>{sidebarQuery ? "No matches" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal("chat")}>Find someone <span>→</span></button>}</div>}
+        {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name={filter === "groups" ? "users" : "search"} size={22} /></span><strong>{sidebarQuery ? "No matches" : filter === "groups" ? "No groups yet" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : filter === "groups" ? "Create a group or join with an invite." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal(filter === "groups" ? "group" : "chat")}>{filter === "groups" ? "Create a group" : "Find someone"}</button>}</div>}
       </div>
-      <div className="sidebar-bottom"><div className={`connection-indicator ${socketOnline ? "is-online" : ""}`}><span />{connectionText}</div>
-        {canRetryConnection ? <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>
+      <div className="sidebar-bottom"><div role="status" className={`connection-indicator ${socketOnline && !sessionUnavailable ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : connectionText}</div>
+        {sessionUnavailable ? <button type="button" className="text-button" onClick={checkSession}>Retry session</button>
+          : canRetryConnection ? <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>
           : <span className="sidebar-user">Signed in as <strong>{user.displayName}</strong></span>}</div>
     </aside>}
 
     <section ref={mainContentRef} className={workspace === "chats" ? `chat-panel ${selected ? "has-chat" : ""}` : "workspace-panel"} aria-label={workspace === "chats" ? "Conversation" : workspace === "calls" ? "Calls" : "Settings"} id="main-content" tabIndex={-1}>
-      {workspace === "calls" ? <CallHistory userId={user.id} online={socketOnline} calling={!!call.view}
+      {workspace !== "chats" && <div className="workspace-connectivity">
+        <span role="status" className={`connection-indicator ${socketOnline && !sessionUnavailable ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : connectionText}</span>
+        {sessionUnavailable ? <button type="button" className="text-button" onClick={checkSession}>Retry session</button>
+          : canRetryConnection && <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>}
+      </div>}
+      {workspace === "calls" ? <CallHistory userId={user.id} online={socketOnline} calling={!!call.view} historyVersion={call.historyVersion}
         contactName={id => { const chat = conversations.find(row => row.id === id); return chat && chat.participants.length > 1 ? conversationName(chat, user.id) : undefined; }}
         onOpenChat={selectConversation} onCall={(id, kind) => void call.start(id, kind)} />
       : workspace === "settings" ? <ChatSettings user={user} compact={compact} onDensityChange={changeDensity} onSave={saveProfile} onSignOut={logout}
@@ -773,7 +810,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           </div>
         </header>
         <div className="chat-connection">
-          <span role="status" className={`connection-indicator ${socketOnline ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : socketOnline && historyLoading ? "Catching up…" : connectionText}</span>
+          <span role="status" className={`connection-indicator ${socketOnline && !sessionUnavailable && !historyLoading ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : socketOnline && historyLoading ? "Catching up…" : connectionText}</span>
           {sessionUnavailable && <button type="button" className="text-button" onClick={() => checkSession()}>Retry session</button>}
           {!sessionUnavailable && canRetryConnection && <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>}
         </div>
@@ -785,12 +822,13 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           <button className="danger-button" type="button" disabled={!pickedMessages.length || working} onClick={() => { setActionError(""); setDeleteTargets(pickedMessages); }}>Delete</button>
           <button className="quiet-button" type="button" onClick={() => { setSelecting(false); setSelectedMessages([]); }}>Done</button>
         </div>}
-        <div ref={scrollRef} className="message-scroll" tabIndex={0} aria-label="Messages" aria-busy={historyLoading || olderLoading} onScroll={event => {
+        <div className="transcript"><div ref={scrollRef} className="message-scroll" tabIndex={0} aria-label="Messages" aria-busy={historyLoading || olderLoading} onScroll={event => {
           const list = event.currentTarget;
           followTail.current = list.scrollHeight - list.scrollTop - list.clientHeight < 96;
+          setAwayFromTail(!followTail.current);
         }}>
           {!!olderCursors[selected.id] && <div className="chat-date"><button className="quiet-button" type="button" disabled={olderLoading} onClick={() => void loadOlder()}>{olderLoading ? "Loading…" : "Load earlier messages"}</button></div>}
-          {!messages.length && historyLoading && <div className="chat-date" role="status"><span>Loading messages…</span></div>}
+          {!messages.length && historyLoading && <SkeletonList label="Loading messages…" history />}
           {historyState === "denied" && <div className="chat-date" role="status"><span>You no longer have access to these messages.</span></div>}
           {(historyState === "unavailable" || historyState === "failed") && <div className="history-feedback" role="status">
             <span>{historyState === "unavailable" ? "Message history is temporarily unavailable." : "Messages couldn't load."}{messages.length > 0 && " Showing previously loaded messages."}</span>
@@ -798,33 +836,14 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           </div>}
           {!messages.length && !pendingMessages.length && historyState === "ready" && <div className="chat-date"><span>No messages yet</span></div>}
           {(messages.length > 0 || pendingMessages.length > 0) && <div className="message-spacer" aria-hidden="true" />}
-          {messages.map(message => {
-            const mine = message.senderId === user.id;
-            const checked = selectedMessages.includes(message.id);
-            return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}`} key={message.id}>
-              {selecting && !message.deletedAt && <label className="message-checkbox"><input type="checkbox" checked={checked} onChange={() => toggleMessage(message.id)} aria-label={`Select message at ${timeLabel(message.createdAt)}`} /></label>}
-              {!selecting && !message.deletedAt && <button className="icon-button message-menu" type="button" title="Message actions"
-                aria-label={`Message actions at ${timeLabel(message.createdAt)}`} disabled={working} onClick={() => setMessageAction(message)}><Icon name="more" size={17} /></button>}
-              {!mine && <Avatar name={selected.type === "group" ? selected.participants.find(person => person.id === message.senderId)?.displayName ?? "Member" : conversationName(selected, user.id)} size="sm" />}
-              <div className="message-stack">
-                {!mine && selected.type === "group" && <span className="message-author">{selected.participants.find(person => person.id === message.senderId)?.displayName ?? "Member"}</span>}
-                <div className="message-bubble">
-                  {!message.deletedAt && message.forwarded && <span className="forwarded-label"><Icon name="forward" size={13} /> Forwarded</span>}
-                  {!message.deletedAt && message.replyTo && <blockquote className="message-reply">
-                    <strong>{message.replyTo.senderId === user.id ? "You" : selected.participants.find(person => person.id === message.replyTo?.senderId)?.displayName ?? "Message"}</strong>
-                    <span>{message.replyTo.deletedAt ? "Message deleted" : message.replyTo.content || "Attachment"}</span>
-                  </blockquote>}
-                  {message.deletedAt ? <em>Message deleted</em> : message.content && <p>{message.content}</p>}
-                  {message.attachment && <a className="attachment-card" href={`/api/backend${message.attachment.downloadPath.replace(/^\/v1/, "")}`} target="_blank" rel="noreferrer"><span className="attachment-icon"><Icon name={message.type === "image" ? "image" : "paperclip"} /></span><span><strong>{message.attachment.fileName}</strong><small>{message.attachment.contentType} · {formatBytes(message.attachment.sizeBytes)}</small></span></a>}
-                  <span className="message-time">{message.editedAt && !message.deletedAt && <span>Edited</span>}{timeLabel(message.createdAt)}{mine && <span className="message-check" aria-label="Sent">✓</span>}</span>
-                </div>
-              </div>
-            </article>;
-          })}
+          <TimelineMessages messages={messages} conversation={selected} userId={user.id} checkedIds={selectedMessages}
+            selecting={selecting} working={working} onToggle={toggleMessage} onActions={setMessageAction} />
           {pendingMessages.map(entry => <article className="message-line mine" key={entry.clientMessageId}>
             <div className="message-stack"><div className="message-bubble">
               <p>{entry.file?.name ?? entry.content}</p>
-              <span className="message-time" role="status">{entry.status === "failed" ? "Send failed" : "Sending…"}</span>
+              <span className={`message-time${entry.status === "failed" ? " failed" : ""}`} role="status">
+                {entry.status === "failed" ? entry.file ? "Attachment send failed" : "Send failed" : entry.file ? "Sending attachment…" : "Sending…"}
+              </span>
             </div>
             {entry.status === "failed" && !closedChat && <div className="outbox-actions">
               <button type="button" className="quiet-button" onClick={() => void transmit(entry)}>Retry send</button>
@@ -834,15 +853,32 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             </div>}</div>
           </article>)}
           <div ref={bottomRef} />
-        </div>
+        </div>{awayFromTail && <button className="quiet-button jump-latest" type="button" onClick={() => {
+          followTail.current = true;
+          setAwayFromTail(false);
+          bottomRef.current?.scrollIntoView({ block: "end", behavior: "instant" });
+          scrollRef.current?.focus({ preventScroll: true });
+        }}><Icon name="down" size={16} /> Latest messages</button>}</div>
         {closedChat ? <p className="chat-closed">This chat is read-only.</p> : <form className="composer" onSubmit={sendMessage}>
           {replyTarget && <div className="composer-reply"><div><strong>Replying to {replyTarget.senderId === user.id ? "yourself" : selected.participants.find(person => person.id === replyTarget.senderId)?.displayName ?? "a message"}</strong><span>{replyTarget.content || replyTarget.attachment?.fileName || "Message"}</span></div>
             <button className="icon-button" type="button" aria-label="Cancel reply" onClick={() => setReplyTarget(null)}><Icon name="close" size={17} /></button></div>}
-          <input ref={fileRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" accept="image/jpeg,image/png,image/webp,video/mp4,audio/mpeg,audio/wav,application/pdf" onChange={event => { const file = event.currentTarget.files?.[0]; if (file) void uploadFile(file); }} />
-          <button className="icon-button attach-button" type="button" aria-label="Attach a file" title="Attach a file" disabled={working} onClick={() => fileRef.current?.click()}><Icon name="paperclip" /></button>
-          <textarea ref={composerRef} value={draft} onChange={event => { const value = event.target.value; setDrafts(current => ({ ...current, [selected.id]: value })); }} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
+          {attachmentDraft && <div className="composer-attachment" role="group" aria-label="Attachment preview"><Icon name="paperclip" size={16} />
+            <strong>{attachmentDraft.name}</strong><button className="icon-button" type="button" aria-label="Remove attachment" onClick={() => {
+              removeChosenFile(selected.id);
+              composerRef.current?.focus();
+            }}><Icon name="close" size={17} /></button>
+          </div>}
+          <input ref={fileRef} className="visually-hidden" type="file" tabIndex={-1} aria-hidden="true" accept="image/jpeg,image/png,image/webp,video/mp4,audio/mpeg,audio/wav,application/pdf" onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            if (file) setChosenFiles(current => ({ ...current, [selected.id]: file }));
+            event.currentTarget.value = "";
+          }} />
+          <div className="composer-controls">
+            <button className="icon-button attach-button" type="button" aria-label="Attach a file" title="Attach a file" disabled={working} onClick={() => fileRef.current?.click()}><Icon name="paperclip" /></button>
+            <textarea ref={composerRef} value={draft} onChange={event => { const value = event.target.value; setDrafts(current => ({ ...current, [selected.id]: value })); }} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
+            <button className="send-button" type="submit" aria-label={attachmentDraft ? "Send attachment" : "Send message"} title={attachmentDraft ? "Send attachment" : "Send message"} disabled={(!draft.trim() && !attachmentDraft) || working}><Icon name="send" size={18} /></button>
+          </div>
           <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>
-          <button className="send-button" type="submit" aria-label="Send message" title="Send message" disabled={!draft.trim() || working}><Icon name="send" size={18} /></button>
         </form>}
       </> : <div className="welcome-panel">
         <div className="welcome-art"><span className="welcome-center"><Icon name="message" size={32} /></span></div>
@@ -892,11 +928,6 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     </ChatDialog>}
     {modal && <PeopleModal mode={modal} onClose={() => setModal(null)} onStart={startConversation} onCreateGroup={createGroup} busy={working} />}
   </main>;
-}
-
-function formatBytes(size: number) {
-  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function PeopleModal({ mode, onClose, onStart, onCreateGroup, busy }: {

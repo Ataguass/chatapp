@@ -4,9 +4,13 @@ import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { startUpstream } from "./upstream.mjs";
 
-const suites = process.argv.length > 2 ? process.argv.slice(2) : ["integration", "browser"];
-const files = { integration: "test/integration/bff.test.mjs", browser: "test/browser/workspace.test.mjs" };
-if (suites.some(name => !files[name])) throw new Error("Expected integration or browser");
+const files = {
+  integration: "test/integration/bff.test.mjs",
+  browser: "test/browser/workspace.test.mjs",
+  design: "test/browser/design.test.mjs",
+};
+const suites = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(files);
+if (suites.some(name => !files[name])) throw new Error("Expected integration, browser, or design");
 const backend = process.env.RC3_API_URL ?? "http://127.0.0.1:14480";
 const port = Number(process.env.WEB_TEST_PORT ?? 14302);
 if (!Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error("WEB_TEST_PORT must be a loopback test port");

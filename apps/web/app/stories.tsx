@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { PublicStory, PublicUser, StoryPrivacy, StoryVisibility } from "@messaging/contracts";
 import { api } from "../lib/client-api";
 import { ChatDialog } from "./chat-dialog";
-import { Avatar, Icon } from "./ui";
+import { Avatar, Icon, SkeletonList } from "./ui";
 
 type Feed = { stories: PublicStory[]; nextCursor: string | null };
 const audiences: { value: StoryVisibility; label: string }[] = [
@@ -27,6 +27,9 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [feedFailed, setFeedFailed] = useState(false);
+  const [retryFeed, setRetryFeed] = useState(0);
+  const [retryPrivacy, setRetryPrivacy] = useState(0);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const storyKey = useRef<string | null>(null);
@@ -35,10 +38,10 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
     const controller = new AbortController();
     const { signal } = controller;
     void api<Feed>("stories/feed", { signal }).then(value => { if (!signal.aborted) setFeed(value); })
-      .catch(() => { if (!signal.aborted) setError("Couldn't load stories."); })
+      .catch(() => { if (!signal.aborted) setFeedFailed(true); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, []);
+  }, [retryFeed]);
 
   useEffect(() => {
     if (mode !== "privacy") return;
@@ -47,7 +50,7 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
     void api<StoryPrivacy>("stories/privacy", { signal }).then(value => { if (!signal.aborted) setPrivacy(value); })
       .catch(() => { if (!signal.aborted) setError("Couldn't load story privacy."); });
     return () => controller.abort();
-  }, [mode]);
+  }, [mode, retryPrivacy]);
 
   useEffect(() => {
     if (mode !== "privacy" || query.trim().length < 2) { setFound([]); return; }
@@ -112,7 +115,13 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
         }}>{value === "feed" ? "Feed" : value === "new" ? "New story" : "Audience"}</button>)}
       </div>}
       {mode === "feed" && !selected && <>
-        {!feed.stories.length && <div className="workspace-empty"><Icon name="story" size={28} /><strong>{loading ? "Loading stories…" : "No active stories"}</strong></div>}
+        {!feed.stories.length && loading && <SkeletonList label="Loading stories…" />}
+        {!feed.stories.length && !loading && !feedFailed && <div className="workspace-empty"><Icon name="story" size={28} /><strong>No active stories</strong></div>}
+        {feedFailed && <div className="notice-stack"><p className="form-error" role="alert">Couldn't load stories.</p>
+          <button className="quiet-button" type="button" onClick={() => {
+            setFeedFailed(false); setLoading(true); setRetryFeed(value => value + 1);
+          }}>Retry stories</button>
+        </div>}
         {feed.stories.map(story => <button className="workspace-row story-row" type="button" disabled={busy} key={story.id} onClick={() => open(story)}>
           <Avatar name={story.author.displayName} /><span className="workspace-row-copy"><strong>{story.author.id === userId ? "Your story" : story.author.displayName}</strong>
             <span>{story.type === "text" ? story.text : story.type === "image" ? "Photo" : "Video"}</span></span>
@@ -125,11 +134,15 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
       </>}
       {selected && <>
         <button type="button" className="quiet-button" disabled={busy} onClick={() => { setSelected(null); setError(""); }}><Icon name="back" size={16} /> Back to stories</button>
-        <div className="profile-summary"><Avatar name={selected.author.displayName} /><div><h3>{selected.author.displayName}</h3><p>Expires {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(selected.expiresAt))}</p></div></div>
-        {selected.text && <p className="story-text">{selected.text}</p>}
-        {selected.media && (selected.type === "image"
-          ? <img className="story-media" src={`/api/backend${selected.media.downloadPath.replace(/^\/v1/, "")}`} alt={`Photo story from ${selected.author.displayName}`} />
-          : <video className="story-media" src={`/api/backend${selected.media.downloadPath.replace(/^\/v1/, "")}`} controls playsInline />)}
+        <div className="story-viewer-card">
+          <progress className="story-lifetime" aria-label="Time remaining when this story opened" max={86_400_000}
+            value={Math.max(0, Math.min(86_400_000, Date.parse(selected.expiresAt) - Date.now()))} />
+          <div className="profile-summary"><Avatar name={selected.author.displayName} src={selected.author.avatarUrl} /><div><h3>{selected.author.displayName}</h3><p>Expires {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(selected.expiresAt))}</p></div></div>
+          {selected.text && <p className="story-text">{selected.text}</p>}
+          {selected.media && (selected.type === "image"
+            ? <img className="story-media" src={`/api/backend${selected.media.downloadPath.replace(/^\/v1/, "")}`} alt={`Photo story from ${selected.author.displayName}`} />
+            : <video className="story-media" src={`/api/backend${selected.media.downloadPath.replace(/^\/v1/, "")}`} controls playsInline />)}
+        </div>
         {selected.author.id === userId && <>
           <div className="dialog-actions">
             <button type="button" className="quiet-button" disabled={busy || !!viewers && !viewerCursor} onClick={loadViewers}>{viewerCursor ? "More viewers" : "Viewers"}</button>
@@ -176,6 +189,9 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
         <button className="primary-button" disabled={busy}>Save audience</button>
       </form> : !error && <p>Loading audience settings…</p>)}
       {error && <p className="form-error" role="alert">{error}</p>}
+      {mode === "privacy" && !privacy && error && <button className="quiet-button" type="button" onClick={() => {
+        setError(""); setRetryPrivacy(value => value + 1);
+      }}>Retry audience settings</button>}
       {feedback && <p className="dialog-feedback" role="status">{feedback}</p>}
     </div>
   </ChatDialog>;

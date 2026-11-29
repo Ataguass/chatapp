@@ -80,9 +80,9 @@ export function ConversationDetails({ conversation, userId, onClose, onUpdated, 
     setConfirmLabel(label);
   }
 
-  return <ChatDialog title={group ? "Group details" : "Chat details"} onClose={() => { if (!busy) onClose(); }}>
+  return <ChatDialog title={group ? "Group details" : "Chat details"} presentation="details" onClose={() => { if (!busy) onClose(); }}>
     <div className="dialog-content-stack" aria-busy={busy}>
-      <div className="profile-summary"><Avatar name={group ? conversation.title ?? "Group" : peer?.displayName ?? "Deleted account"} size="lg" /><div>
+      <div className="profile-summary"><Avatar name={group ? conversation.title ?? "Group" : peer?.displayName ?? "Deleted account"} src={group ? undefined : peer?.avatarUrl} size="lg" /><div>
         <h3>{group ? conversation.title : peer?.displayName ?? "Deleted account"}</h3>
         <p>{group ? `${conversation.participants.length} members` : peer ? `@${peer.username}` : "Read-only chat"}</p>
       </div></div>

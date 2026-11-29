@@ -29,6 +29,8 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     shield: <><path d="m12 22 5-4a7 7 0 0 0 3-6V5l-8-3-8 3v7a7 7 0 0 0 3 6z"/><path d="m9 12 2 2 4-4"/></>,
     edit: <><path d="m4 16 11-11 4 4L8 20H4zM13 7l4 4"/></>,
     search: <><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></>,
+    appearance: <><circle cx="12" cy="12" r="8" /><path d="M12 4v16m0-3 4-4m-4 0 5-5" /></>,
+    down: <path d="m6 9 6 6 6-6" />,
     plus: <><path d="M12 5v14M5 12h14" /></>,
     send: <><path d="m21 3-7.2 18-3.6-7.2L3 10.2 21 3Z" /><path d="M10.2 13.8 15 9" /></>,
     paperclip: <><path d="m8.5 12.5 7-7a4 4 0 0 1 5.7 5.7l-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2" /></>,
@@ -44,4 +46,13 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     message: <><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z" /></>,
   };
   return <svg {...common}>{paths[name] ?? paths.message}</svg>;
+}
+
+export function SkeletonList({ label, history = false }: { label: string; history?: boolean }) {
+  return <div className={`skeleton-list${history ? " history-loading" : ""}`} role="status">
+    <span className="visually-hidden">{label}</span>
+    {[0, 1, 2].map(row => <div className="skeleton-row" key={row} aria-hidden="true">
+      <span className="skeleton-avatar" /><span className="skeleton-label" />
+    </div>)}
+  </div>;
 }

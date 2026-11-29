@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Socket } from "socket.io-client";
 import type { CallIceConfiguration, CallInvitation, CallKind, CallSignal, DirectCallInvitationView } from "@messaging/contracts";
 import { api } from "../lib/client-api";
+import { Avatar } from "./ui";
 
 type Phase = "incoming" | "preparing" | "ringing" | "connecting" | "connected";
 type CallView = CallInvitation & { phase: Phase; local?: MediaStream; remote?: MediaStream };
@@ -39,6 +40,7 @@ async function iceConfiguration(): Promise<RTCConfiguration> {
 export function useDirectCall(socket: Socket | null, userId: string | undefined, notify: (message: string) => void) {
   const active = useRef<RunningCall | null>(null);
   const [view, setView] = useState<CallView | null>(null);
+  const [historyVersion, setHistoryVersion] = useState(0);
 
   const update = useCallback((call: RunningCall) => {
     if (active.current === call) {
@@ -215,6 +217,7 @@ export function useDirectCall(socket: Socket | null, userId: string | undefined,
       if (pending === callId) pending = undefined;
       const call = active.current;
       if (call?.callId === callId) finish(call, reason, false);
+      setHistoryVersion(version => version + 1);
     }
     function onDisconnect() {
       pending = undefined;
@@ -237,7 +240,7 @@ export function useDirectCall(socket: Socket | null, userId: string | undefined,
     };
   }, [finish, sendSignal, socket, update]);
 
-  return { view, start, accept, end: () => { if (active.current) finish(active.current); } };
+  return { view, historyVersion, start, accept, end: () => { if (active.current) finish(active.current); } };
 }
 
 function CallMedia({ stream, video, local = false }: { stream?: MediaStream; video: boolean; local?: boolean }) {
@@ -259,7 +262,9 @@ export function CallPanel({ call, name, onAccept, onEnd }: { call: CallView; nam
   const hasCamera = call.local?.getVideoTracks().some(track => track.readyState === "live");
   const status: Record<Phase, string> = { incoming: "Incoming", preparing: "Waiting for device access", ringing: "Ringing", connecting: "Connecting", connected: "Connected" };
   return <section className="call-panel" aria-label={video ? "Video call" : "Voice call"}>
-    <div className="call-heading"><strong>{video ? "Video call" : "Voice call"} · {name}</strong><span role="status">{status[call.phase]}</span></div>
+    <div className="call-identity"><Avatar name={name} size="lg" />
+      <div className="call-heading"><strong>{video ? "Video call" : "Voice call"} · {name}</strong><span role="status">{status[call.phase]}</span></div>
+    </div>
     {call.remote && (video ? <div className="call-video"><CallMedia stream={call.remote} video />{hasCamera && <CallMedia stream={call.local} video local />}</div> :
       <CallMedia stream={call.remote} video={false} />)}
     {video && call.local && !hasCamera && <span role="status">Camera unavailable. The call can continue with audio.</span>}

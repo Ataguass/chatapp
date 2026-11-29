@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 const nextConfig: NextConfig = {
   agentRules: false,
+  devIndicators: false,
   poweredByHeader: false,
   output: "standalone",
   outputFileTracingRoot: resolve(process.cwd(), "../.."),
