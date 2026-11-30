@@ -23,6 +23,8 @@ export function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user
   const [googlePopup, setGooglePopup] = useState<(() => Promise<string>) | null>(null);
   const [googleSignup, setGoogleSignup] = useState<GoogleSignupGrantResponse | null>(null);
   const signupUsername = useRef<HTMLInputElement>(null);
+  const registrationName = useRef<HTMLInputElement>(null);
+  const focusModeField = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -39,8 +41,12 @@ export function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user
   }, []);
 
   useEffect(() => {
-    if (googleSignup) signupUsername.current?.focus();
-  }, [googleSignup]);
+    if (googleSignup || focusModeField.current) {
+      const field = !googleSignup && mode === "register" ? registrationName : signupUsername;
+      field.current?.focus();
+      focusModeField.current = false;
+    }
+  }, [googleSignup, mode]);
 
   async function continueWithGoogle() {
     if (busy || !googlePopup) return;
@@ -117,7 +123,7 @@ export function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user
         </div>
         {(recovered || notice) && <p className="dialog-feedback" role="status">{recovered ? "Password reset. Sign in with your new password, then generate new recovery codes in Settings." : notice}</p>}
         <form className="auth-form" onSubmit={submit} aria-busy={busy === "password" || busy === "signup"}>
-          {mode === "register" && !googleSignup && <label>Display name<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} placeholder="What should we call you?" maxLength={100} /></label>}
+          {mode === "register" && !googleSignup && <label>Display name<input ref={registrationName} autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} placeholder="What should we call you?" maxLength={100} /></label>}
           <label>Username<input ref={signupUsername} autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={event => setUsername(event.target.value)} placeholder="your_username" minLength={3} maxLength={32} pattern={googleSignup ? "[a-zA-Z0-9_]{3,32}" : undefined} required /></label>
           {googleSignup
             ? <label>Display name (optional)<input autoComplete="name" value={displayName} onChange={event => setDisplayName(event.target.value)} maxLength={100} /></label>
@@ -129,6 +135,7 @@ export function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user
           </button>
         </form>
         {googleSignup ? <p className="auth-switch"><button type="button" disabled={!!busy} onClick={() => {
+          focusModeField.current = true;
           setGoogleSignup(null); setMode("login"); setError("");
         }}>Back to sign in</button></p> : <>
           {googlePopup && <button type="button" className="auth-google" disabled={!!busy}
@@ -137,7 +144,11 @@ export function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user
             {busy === "google" ? "Connecting to Google…" : "Continue with Google"}
           </button>}
           {mode === "login" && <p className="auth-switch"><button type="button" disabled={!!busy} onClick={() => setRecovering(true)}>Forgot password?</button></p>}
-          <p className="auth-switch">{mode === "login" ? "New around here?" : "Already have an account?"} <button type="button" disabled={!!busy} onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>{mode === "login" ? "Create an account" : "Sign in"}</button></p>
+          <p className="auth-switch">{mode === "login" ? "New around here?" : "Already have an account?"} <button type="button" disabled={!!busy} onClick={() => {
+            focusModeField.current = true;
+            setMode(mode === "login" ? "register" : "login");
+            setError("");
+          }}>{mode === "login" ? "Create an account" : "Sign in"}</button></p>
         </>}
       </div>
     </section>

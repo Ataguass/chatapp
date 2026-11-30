@@ -18,7 +18,9 @@ export function ChatDialog({ title, onClose, children, presentation = "modal" }:
     return () => {
       if (element.open) element.close();
       requestAnimationFrame(() => {
-        if (trigger?.isConnected && document.activeElement === document.body && !document.querySelector("dialog[open]")) {
+        const visibleDialog = [...document.querySelectorAll("dialog[open]")].at(-1);
+        if (trigger?.isConnected && document.activeElement === document.body &&
+          (!visibleDialog || visibleDialog.contains(trigger))) {
           trigger.focus({ preventScroll: true });
         }
       });

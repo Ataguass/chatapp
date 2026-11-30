@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PublicAttachment, PublicMessage } from "@messaging/contracts";
 import { formatMediaSize, privateMediaUrl } from "../lib/media";
 import { Icon, SkeletonList } from "./ui";
@@ -8,19 +8,26 @@ import { Icon, SkeletonList } from "./ui";
 function SharedAttachment({ attachment, onOpen }: { attachment: PublicAttachment; onOpen: (id: string) => void }) {
   const [previewFailed, setPreviewFailed] = useState(false);
   const [status, setStatus] = useState<"idle" | "checking" | "available" | "unavailable" | "failed">("idle");
+  const request = useRef<AbortController | null>(null);
   const url = privateMediaUrl(attachment.downloadPath);
   const visual = attachment.category === "image" || attachment.category === "video";
+  useEffect(() => () => { request.current?.abort(); }, [url]);
   async function check() {
     if (!url) return;
+    request.current?.abort();
+    const pending = new AbortController();
+    request.current = pending;
     setStatus("checking");
     try {
-      const response = await fetch(url, { method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(10_000) });
-      setStatus(response.ok ? "available" : [401, 403, 404, 410].includes(response.status) ? "unavailable" : "failed");
-    } catch { setStatus("failed"); }
+      const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(10_000)]);
+      const response = await fetch(url, { method: "HEAD", cache: "no-store", signal });
+      if (!pending.signal.aborted) setStatus(response.ok ? "available" : [401, 403, 404, 410].includes(response.status) ? "unavailable" : "failed");
+    } catch { if (!pending.signal.aborted) setStatus("failed"); }
+    finally { if (request.current === pending) request.current = null; }
   }
   return <li className="shared-attachment">
     {visual && url && <button className="shared-tile" type="button" aria-label={`View ${attachment.fileName}`} onClick={() => onOpen(attachment.id)}>
-      {attachment.category === "image" && !previewFailed ? <img className="shared-preview" src={url} alt="" loading="lazy"
+      {attachment.category === "image" && !previewFailed ? <img className="shared-preview" src={url} alt="" loading="lazy" fetchPriority="low"
         decoding="async" onError={() => setPreviewFailed(true)} /> : <Icon name={attachment.category === "video" ? "play" : "image"} size={24} />}
     </button>}
     <div className="shared-caption"><Icon name={attachment.category === "image" ? "image" : "paperclip"} size={16} />
@@ -48,9 +55,18 @@ export function ConversationMedia({ messages, loading, hasOlder, olderLoading, o
   onOpen: (id: string) => void;
 }) {
   const [kind, setKind] = useState<"images" | "videos" | "files">("images");
-  const attachments = messages.flatMap(message => !message.deletedAt && message.attachment ? [message.attachment] : []);
-  const matches = attachments.filter(attachment => kind === "images" ? attachment.category === "image" :
-    kind === "videos" ? attachment.category === "video" : attachment.category !== "image" && attachment.category !== "video").reverse();
+  const attachments = useMemo(() => {
+    const groups: Record<typeof kind, PublicAttachment[]> = { images: [], videos: [], files: [] };
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const { attachment, deletedAt } = messages[index];
+      if (attachment && !deletedAt) {
+        const group = attachment.category === "image" ? "images" : attachment.category === "video" ? "videos" : "files";
+        groups[group].push(attachment);
+      }
+    }
+    return groups;
+  }, [messages]);
+  const matches = attachments[kind];
   return <div className="dialog-content-stack">
     <div className="account-tabs" aria-label="Attachment type">
       <button type="button" aria-pressed={kind === "images"} onClick={() => setKind("images")}>Images</button>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { ConversationSummary, PublicMessage, PublicUser } from "@messaging/contracts";
 import { api } from "../lib/client-api";
 import { ApiError } from "../lib/http-error";
@@ -38,6 +38,9 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
   const [people, setPeople] = useState<PublicUser[]>([]);
   const [pending, setPending] = useState<(() => Promise<void>) | null>(null);
   const [confirmLabel, setConfirmLabel] = useState("");
+  const confirmId = useId();
+  const confirmCancel = useRef<HTMLButtonElement>(null);
+  const confirmTrigger = useRef<HTMLElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
@@ -108,9 +111,13 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
   }
 
   function confirm(label: string, action: () => Promise<void>) {
+    confirmTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setPending(() => action);
     setConfirmLabel(label);
   }
+  useEffect(() => {
+    if (pending) confirmCancel.current?.focus();
+  }, [pending]);
 
   return <ChatDialog title={group ? "Group details" : "Chat details"} presentation="details" onClose={() => { if (!busy) onClose(); }}>
     <div className="dialog-content-stack" aria-busy={busy}>
@@ -208,9 +215,12 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
         await api(`users/${peer.id}/block`, { method: "POST" });
         onClose();
       })}>Block account</button>}
-      {pending && <div className="account-confirm">
-        <p>{confirmLabel}</p>
-        <div className="dialog-actions"><button className="quiet-button" type="button" disabled={busy} onClick={() => setPending(null)}>Cancel</button>
+      {pending && <div className="account-confirm" role="group" aria-labelledby={confirmId}>
+        <p id={confirmId}>{confirmLabel}</p>
+        <div className="dialog-actions"><button ref={confirmCancel} className="quiet-button" type="button" disabled={busy} onClick={() => {
+          setPending(null);
+          confirmTrigger.current?.focus();
+        }}>Cancel</button>
           <button className="danger-button" type="button" disabled={busy} onClick={() => void run(async () => {
             await pending(); setPending(null);
           }, "Couldn't complete this change.")}>Confirm</button></div>

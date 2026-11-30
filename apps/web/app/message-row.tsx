@@ -1,8 +1,8 @@
 "use client";
 
-import { Fragment, memo } from "react";
+import { Fragment, memo, useMemo } from "react";
 import type { ConversationReadCursorView, ConversationSummary, DeliveryCursor, PublicMessage } from "@messaging/contracts";
-import { receiptLabel } from "../lib/conversation-signals";
+import { createReceiptLabeler } from "../lib/conversation-signals";
 import { formatMediaSize, privateMediaUrl } from "../lib/media";
 import { Avatar, Icon } from "./ui";
 
@@ -26,31 +26,46 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
   onActions: (message: PublicMessage) => void;
   onOpenMedia: (id: string) => void;
 }) {
-  const participants = new Map(conversation.participants.map(person => [person.id, person.displayName]));
-  const peers = [...participants.keys()].filter(id => id !== userId);
-  const positions = new Map(messages.map(message => [message.id, message.position]));
-  const checked = new Set(checkedIds);
-  let previousDay = "";
+  const participants = useMemo(() => new Map(conversation.participants.map(person => [person.id, person.displayName])),
+    [conversation.participants]);
+  const peers = useMemo(() => [...participants.keys()].filter(id => id !== userId), [participants, userId]);
+  const positions = useMemo(() => new Map(messages.map(message => [message.id, message.position])), [messages]);
+  const receipt = useMemo(() => createReceiptLabeler(positions, reads, deliveries, peers, conversation.type === "group"),
+    [positions, reads, deliveries, peers, conversation.type]);
+  const checked = useMemo(() => new Set(checkedIds), [checkedIds]);
+  const grouping = useMemo(() => groupMessages(messages), [messages]);
   return messages.map((message, index) => {
-    const day = dateFormatter.format(new Date(message.createdAt));
-    const newDay = previousDay !== day;
-    previousDay = day;
-    const previous = messages[index - 1];
-    const grouped = !newDay && previous.senderId === message.senderId &&
-      Math.abs(Date.parse(message.createdAt) - Date.parse(previous.createdAt)) < 5 * 60_000;
+    const { date, grouped } = grouping[index];
     const replySender = message.replyTo?.senderId;
     return <Fragment key={message.id}>
-      {newDay && <div className="chat-date"><span>{day}</span></div>}
+      {date && <div className="chat-date"><span>{date}</span></div>}
       <MessageRow message={message} mine={message.senderId === userId} author={participants.get(message.senderId) ?? "Deleted account"}
-        receipt={message.senderId === userId ? receiptLabel(message, positions, reads, deliveries, peers, conversation.type === "group") : "Sent"}
+        receipt={message.senderId === userId ? receipt(message) : "Sent"}
         group={conversation.type === "group"} grouped={grouped} selecting={selecting} checked={checked.has(message.id)}
         working={working} replyAuthor={replySender === userId ? "You" : participants.get(replySender ?? "") ?? "Message"}
-        onToggle={() => onToggle(message.id)} onActions={() => onActions(message)} onOpenMedia={onOpenMedia} />
+        onToggle={onToggle} onActions={onActions} onOpenMedia={onOpenMedia} />
     </Fragment>;
   });
 });
 
-function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, receipt, onToggle, onActions, onOpenMedia }: {
+function groupMessages(messages: PublicMessage[]) {
+  let previousDay: number | undefined;
+  let previousTime = 0;
+  let previousSender: string | undefined;
+  return messages.map(message => {
+    const date = new Date(message.createdAt);
+    const day = (date.getFullYear() * 12 + date.getMonth()) * 32 + date.getDate();
+    const time = date.getTime();
+    const newDay = day !== previousDay;
+    const grouped = !newDay && previousSender === message.senderId && Math.abs(time - previousTime) < 5 * 60_000;
+    previousDay = day;
+    previousTime = time;
+    previousSender = message.senderId;
+    return { date: newDay ? dateFormatter.format(date) : null, grouped };
+  });
+}
+
+const MessageRow = memo(function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, receipt, onToggle, onActions, onOpenMedia }: {
   message: PublicMessage;
   mine: boolean;
   author: string;
@@ -61,17 +76,17 @@ function MessageRow({ message, mine, author, group, grouped, selecting, checked,
   working: boolean;
   replyAuthor: string;
   receipt: string;
-  onToggle: () => void;
-  onActions: () => void;
+  onToggle: (id: string) => void;
+  onActions: (message: PublicMessage) => void;
   onOpenMedia: (id: string) => void;
 }) {
   const attachment = !message.deletedAt ? message.attachment : null;
   const download = attachment ? privateMediaUrl(attachment.downloadPath) : null;
   const time = timeLabel(message.createdAt);
   return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}${grouped ? " is-grouped" : ""}`}>
-    {selecting && !message.deletedAt && <label className="message-checkbox"><input type="checkbox" checked={checked} onChange={onToggle} aria-label={`Select message at ${time}`} /></label>}
+    {selecting && !message.deletedAt && <label className="message-checkbox"><input type="checkbox" checked={checked} onChange={() => onToggle(message.id)} aria-label={`Select message at ${time}`} /></label>}
     {!selecting && !message.deletedAt && <button className="icon-button message-menu" type="button" title="Message actions"
-      aria-label={`Message actions at ${time}`} disabled={working} onClick={onActions}><Icon name="more" size={17} /></button>}
+      aria-label={`Message actions at ${time}`} disabled={working} onClick={() => onActions(message)}><Icon name="more" size={17} /></button>}
     {!mine && <span className="message-avatar" aria-hidden={grouped || undefined}><Avatar name={author} size="sm" /></span>}
     <div className="message-stack">
       {!mine && group && !grouped && <span className="message-author">{author}</span>}
@@ -99,4 +114,4 @@ function MessageRow({ message, mine, author, group, grouped, selecting, checked,
       </div>
     </div>
   </article>;
-}
+});

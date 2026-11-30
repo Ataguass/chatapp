@@ -71,7 +71,19 @@ export function createChatStore(storage: RecordStorage | null, userId: string, n
   function draftKey(id: string) { return prefix + "draft:" + id; }
   function contentKey(version: string) { return prefix + "text:" + version; }
   function queueKey(id: string) { return prefix + "send:" + id; }
-  function queued(id: string) { return record<QueuedSend>(queueKey(id), sendLifetime); }
+  function queued(id: string) {
+    const key = queueKey(id);
+    const entry = record<QueuedSend>(key, sendLifetime);
+    if (!entry) return null;
+    if (entry.clientMessageId === id && typeof entry.conversationId === "string" &&
+        typeof entry.content === "string" && (entry.fileName === undefined || typeof entry.fileName === "string") &&
+        (entry.status === "pending" || entry.status === "sending" || entry.status === "failed") &&
+        Number.isSafeInteger(entry.attempts) && entry.attempts >= 0 &&
+        (entry.retryAt === null || Number.isSafeInteger(entry.retryAt))) return entry;
+    write(key, null);
+    files.delete(id);
+    return null;
+  }
 
   function snapshot(): ChatSnapshot {
     const drafts: Record<string, Draft> = Object.create(null);

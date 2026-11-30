@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { promisify } from "node:util";
+import { restartFixtureApi, updateFixture } from "../support/disposable-rc3.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 import { account, backend, native, registerNative, web } from "../support/accounts.mjs";
 import { openChromium } from "../support/chromium.mjs";
@@ -33,7 +32,6 @@ const telemetry = String.raw`(() => {
 })()`;
 const offline = "Object.defineProperty(navigator, 'onLine', { configurable:true, value:false }); dispatchEvent(new Event('offline'));";
 const online = "delete navigator.onLine; dispatchEvent(new Event('online'));";
-const docker = promisify(execFile);
 
 function page(browser) {
   const { send, evaluate, waitFor } = browser;
@@ -292,9 +290,8 @@ test("two independent Edge profiles use real RC3 signaling and local WebRTC medi
       await start("voice");
       const id = (await history(userA)).calls[0].id;
       assert.match(id, /^[a-f0-9-]{36}$/);
-      await docker("docker", ["--context", "desktop-linux", "exec", "chatapp-web6-verification-postgres-1",
-        "psql", "-U", "messaging", "-d", "messaging", "-v", "ON_ERROR_STOP=1", "-c",
-        "UPDATE direct_calls SET expires_at=now()-interval '1 second' WHERE id='" + id + "'"], { windowsHide:true });
+      await updateFixture("UPDATE direct_calls SET expires_at=now()-interval '1 second' WHERE id='" + id + "'",
+        "chatapp-web6-verification");
       const stale = await native("calls/" + id + "/accept", "POST", undefined, userB.accessToken);
       assert.equal(stale.status, 409);
       await Promise.all([a.clear(), b.clear()]);
@@ -314,7 +311,7 @@ test("two independent Edge profiles use real RC3 signaling and local WebRTC medi
       await start("voice");
       await b.click("Accept");
       await Promise.all([a.phase("active"), b.phase("active"), a.rtp("audio")]);
-      await docker("docker", ["--context", "desktop-linux", "restart", "chatapp-web6-verification-api-1"], { windowsHide:true });
+      await restartFixtureApi("chatapp-web6-verification");
       await Promise.all([a.clear(), b.clear()]);
       await Promise.all([assertCleanup(a), assertCleanup(b)]);
       await a.open("#calls");

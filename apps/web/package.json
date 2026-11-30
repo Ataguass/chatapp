@@ -13,6 +13,9 @@
     "test:design": "node test/support/run-local.mjs design",
     "test:media": "node test/support/run-local.mjs media",
     "test:calls": "node test/support/run-local.mjs calls",
+    "test:a11y": "node test/support/run-local.mjs a11y",
+    "test:compat": "node test/support/run-local.mjs compat",
+    "test:history": "node test/support/run-local.mjs history",
     "test": "pnpm run test:unit && node test/support/run-local.mjs"
   },
   "dependencies": {

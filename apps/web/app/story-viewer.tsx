@@ -9,14 +9,15 @@ import { Avatar, Icon } from "./ui";
 const lifetime = 86_400_000;
 const expiresFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
-export function StoryViewer({ story, index, count, busy, interacting, onBack, onStep, onExpired }: {
+export function StoryViewer({ story, index, count, busy, interacting, entryFocus, onBack, onStep, onExpired }: {
   story: PublicStory;
   index: number;
   count: number;
   busy: boolean;
   interacting: boolean;
+  entryFocus: number | null;
   onBack: () => void;
-  onStep: (direction: number) => void;
+  onStep: (direction: number, manual: boolean) => void;
   onExpired: () => void;
 }) {
   const [paused, setPaused] = useState(false);
@@ -25,6 +26,10 @@ export function StoryViewer({ story, index, count, busy, interacting, onBack, on
   const [hidden, setHidden] = useState(() => document.hidden);
   const [decoded, setDecoded] = useState(story.type === "text");
   const [elapsed, setElapsed] = useState(0);
+  const backButton = useRef<HTMLButtonElement>(null);
+  const previousButton = useRef<HTMLButtonElement>(null);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const focusedOnEntry = useRef(false);
   const advance = useRef(onStep);
   const expire = useRef(onExpired);
   advance.current = onStep;
@@ -32,6 +37,14 @@ export function StoryViewer({ story, index, count, busy, interacting, onBack, on
   const duration = story.type === "text" ? 10_000 : 7000;
   const playing = !paused && !held && !reduce && !hidden && !busy && !interacting && decoded && story.type !== "video";
   const finished = elapsed >= duration;
+
+  useEffect(() => {
+    if (busy || focusedOnEntry.current || entryFocus === null) return;
+    focusedOnEntry.current = true;
+    const preferred = entryFocus > 0 ? [nextButton, previousButton, backButton]
+      : entryFocus < 0 ? [previousButton, nextButton, backButton] : [backButton];
+    preferred.find(button => button.current && !button.current.disabled)?.current?.focus({ preventScroll: true });
+  }, [busy, entryFocus]);
 
   useEffect(() => {
     const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -66,7 +79,7 @@ export function StoryViewer({ story, index, count, busy, interacting, onBack, on
   }, [playing, duration, finished]);
 
   useEffect(() => {
-    if (elapsed >= duration && index < count - 1) advance.current(1);
+    if (elapsed >= duration && index < count - 1) advance.current(1, false);
   }, [elapsed, duration, index, count]);
 
   function togglePlayback() {
@@ -76,17 +89,17 @@ export function StoryViewer({ story, index, count, busy, interacting, onBack, on
 
   return <div className="story-viewer" onKeyDown={event => {
     if (event.target instanceof HTMLVideoElement || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === "ArrowLeft" && index > 0) { event.preventDefault(); onStep(-1); }
-    if (event.key === "ArrowRight" && index < count - 1) { event.preventDefault(); onStep(1); }
+    if (event.key === "ArrowLeft" && index > 0) { event.preventDefault(); onStep(-1, true); }
+    if (event.key === "ArrowRight" && index < count - 1) { event.preventDefault(); onStep(1, true); }
   }}>
     <div className="story-view-top">
-      <button type="button" className="quiet-button" disabled={busy} onClick={onBack}><Icon name="back" size={17} /> Back to stories</button>
+      <button ref={backButton} type="button" className="quiet-button" disabled={busy} onClick={onBack}><Icon name="back" size={17} /> Back to stories</button>
       <span className="field-hint" aria-live="polite">{index + 1} of {count}</span>
     </div>
     <div className="story-viewer-card">
       <progress className="story-lifetime visually-hidden" aria-label="Time remaining when this story opened"
         max={lifetime} value={Math.max(0, Math.min(lifetime, Date.parse(story.expiresAt) - Date.now()))} />
-      {story.type !== "video" && <progress className="story-playback" aria-label="Story playback progress" max={duration} value={elapsed} />}
+      {story.type !== "video" && <progress className="story-playback" aria-hidden="true" max={duration} value={elapsed} />}
       <div className="profile-summary story-byline">
         <Avatar name={story.author.displayName} src={story.author.avatarUrl} />
         <div><h3>{story.author.displayName}</h3><p>Expires {expiresFormatter.format(new Date(story.expiresAt))}</p></div>
@@ -99,10 +112,10 @@ export function StoryViewer({ story, index, count, busy, interacting, onBack, on
       </div>
     </div>
     <div className="story-view-controls">
-      <button className="icon-button" type="button" aria-label="Previous story" disabled={busy || index <= 0} onClick={() => onStep(-1)}><Icon name="back" /></button>
+      <button ref={previousButton} className="icon-button" type="button" aria-label="Previous story" disabled={busy || index <= 0} onClick={() => onStep(-1, true)}><Icon name="back" /></button>
       {!reduce && story.type !== "video" && <button className="icon-button" type="button" aria-label={paused || elapsed >= duration ? "Play story" : "Pause story"}
         onClick={togglePlayback}><Icon name={paused || elapsed >= duration ? "play" : "pause"} /></button>}
-      <button className="icon-button" type="button" aria-label="Next story" disabled={busy || index >= count - 1} onClick={() => onStep(1)}><Icon name="chevron" /></button>
+      <button ref={nextButton} className="icon-button" type="button" aria-label="Next story" disabled={busy || index >= count - 1} onClick={() => onStep(1, true)}><Icon name="chevron" /></button>
     </div>
   </div>;
 }

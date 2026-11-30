@@ -75,6 +75,26 @@ test("quota failure keeps editable data in memory and reports volatile storage",
   assert.deepEqual(createChatStore(storage, "different").snapshot().sends, {});
 });
 
+test("corrupt record shapes are discarded without touching valid drafts or another account", () => {
+  const storage = memory();
+  const store = createChatStore(storage, "owner", () => 500);
+  const outsider = createChatStore(storage, "outsider", () => 500);
+  store.writeDraft("chat", "keep this draft");
+  store.enqueue({ clientMessageId: "valid", conversationId: "chat", content: "valid v1 record" });
+  outsider.enqueue({ clientMessageId: "other", conversationId: "chat", content: "another account" });
+  const corrupt = "chatapp.chat.v1.owner.send:corrupt";
+  storage.setItem(corrupt, JSON.stringify({ clientMessageId: "corrupt", conversationId: "chat", at: 500,
+    content: { unexpected: true }, attempts: 0, status: "pending", retryAt: null }));
+  const broken = "chatapp.chat.v1.owner.send:broken";
+  storage.setItem(broken, "{cannot parse");
+  const snapshot = store.snapshot();
+  assert.equal(snapshot.drafts.chat.content, "keep this draft");
+  assert.deepEqual(Object.keys(snapshot.sends), ["valid"]);
+  assert.equal(storage.getItem(corrupt), null);
+  assert.equal(storage.getItem(broken), null);
+  assert.equal(outsider.snapshot().sends.other.content, "another account");
+});
+
 test("only the head of each conversation runs and temporary failures back off", () => {
   let now = 1;
   const store = createChatStore(memory(), "owner", () => now++);

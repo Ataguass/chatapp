@@ -71,7 +71,7 @@ export function ChatSettings({ user, compact, onDensityChange, onSave, onSignOut
 
   return <div className="workspace-body settings-body">
     <header className="workspace-heading"><span className="workspace-heading-icon"><Icon name="settings" /></span><h1>Settings</h1><p>Manage your profile, privacy, notifications, and devices.</p></header>
-    <div className="account-tabs" aria-label="Settings sections">
+    <div className="account-tabs" role="group" aria-label="Settings sections">
       {sections.map(tab => <button type="button" key={tab} aria-pressed={tab === section} disabled={busy} onClick={() => {
         setSection(tab); setLoading(tab !== "Profile"); setError(""); setFeedback(""); setConfirmSignOut(false);
       }}>{tab}</button>)}

@@ -8,15 +8,7 @@ import { CallDeviceError, captureMedia, stopMedia, switchCamera } from "./media"
 import { createPeer } from "./peer";
 import { accepted, callAction, callFeedback, iceConfiguration, invitation, invitations, reconnectWindow, ringing, signalAction, type CallPhase } from "./protocol";
 
-export type CallView = CallInvitation & {
-  phase: CallPhase;
-  local?: MediaStream;
-  remote?: MediaStream;
-  activeAt?: number;
-  issue?: string;
-  resumeRequired?: boolean;
-  outgoing: boolean;
-};
+import { createCallViewStore, type CallView } from "./view-store";
 
 type Running = CallView & {
   lifetime: AbortController;
@@ -43,11 +35,17 @@ const retryIn = (error: unknown, fallback: number) => Math.max(fallback, error i
 const quiet = () => undefined;
 
 export function useDirectCall(socket: Socket | null, userId: string, notify: (message: string) => void) {
-  const [view, setView] = useState<CallView | null>(null);
-  const [historyVersion, setHistoryVersion] = useState(0);
   const latestNotice = useRef(notify);
   latestNotice.current = notify;
   const controls = useRef<Controls>({ start: quiet, accept: quiet, end: quiet, resume: quiet, camera: quiet });
+  const [controller] = useState(() => ({
+    ...createCallViewStore(),
+    start: (id: string, kind: CallKind) => controls.current.start(id, kind),
+    accept: () => controls.current.accept(),
+    end: () => controls.current.end(),
+    resume: () => controls.current.resume(),
+    camera: () => controls.current.camera(),
+  }));
 
   useEffect(() => {
     if (!socket) return;
@@ -65,7 +63,7 @@ export function useDirectCall(socket: Socket | null, userId: string, notify: (me
     let verifying = false;
     let firstDiscovery = true;
     let discoverAgain = false;
-    const history = () => setHistoryVersion(version => version + 1);
+    const history = controller.refreshHistory;
     const live = (call: Running) => active === call && !lifetime.signal.aborted && !call.lifetime.signal.aborted;
 
     function saved() {
@@ -77,7 +75,8 @@ export function useDirectCall(socket: Socket | null, userId: string, notify: (me
     function publish(call: Running) {
       if (!live(call)) return;
       const { callId, conversationId, callerId, kind, phase, local, remote, activeAt, issue, resumeRequired, outgoing } = call;
-      setView({ callId, conversationId, callerId, kind, phase, local, remote, activeAt, issue, resumeRequired, outgoing });
+      const hasCamera = local?.getVideoTracks().some(track => track.readyState === "live") ?? false;
+      controller.setView({ callId, conversationId, callerId, kind, phase, local, remote, activeAt, issue, resumeRequired, outgoing, hasCamera });
     }
     function dispose(call: Running) {
       call.lifetime.abort();
@@ -94,12 +93,12 @@ export function useDirectCall(socket: Socket | null, userId: string, notify: (me
       if (!call.outgoing && closeInvitation) closedInvitations.set(call.callId, Date.now() + 60_000);
       if (saved() === call.callId) remember(null);
       dispose(call);
-      setView(null);
+      controller.setView(null);
       history();
       if (message) latestNotice.current(message);
     }
     function fresh(details: CallInvitation, phase: CallPhase) {
-      const call: Running = { ...details, phase, outgoing: details.callerId === userId, lifetime: new AbortController() };
+      const call: Running = { ...details, phase, outgoing: details.callerId === userId, hasCamera: false, lifetime: new AbortController() };
       active = call;
       publish(call);
       return call;
@@ -444,7 +443,7 @@ export function useDirectCall(socket: Socket | null, userId: string, notify: (me
     return () => {
       lifetime.abort();
       if (active) dispose(active);
-      setView(null);
+      controller.setView(null);
       clearTimeout(retryDiscovery);
       terminalRetries.forEach(timer => clearTimeout(timer));
       document.removeEventListener("visibilitychange", onVisible);
@@ -453,9 +452,9 @@ export function useDirectCall(socket: Socket | null, userId: string, notify: (me
         .off("call:signal", onSignal).off("call:ended", onEnded);
       controls.current = { start: quiet, accept: quiet, end: quiet, resume: quiet, camera: quiet };
     };
-  }, [socket, userId]);
+  }, [controller, socket, userId]);
 
-  return { view, historyVersion, start: (id: string, kind: CallKind) => controls.current.start(id, kind),
-    accept: () => controls.current.accept(), end: () => controls.current.end(),
-    resume: () => controls.current.resume(), camera: () => controls.current.camera() };
+  return controller;
 }
+
+export type CallController = ReturnType<typeof useDirectCall>;

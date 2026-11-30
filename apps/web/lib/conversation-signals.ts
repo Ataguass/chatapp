@@ -12,20 +12,34 @@ export function comparePosition(left: string, right: string) {
   return left.length - right.length || left.localeCompare(right);
 }
 
-export function receiptLabel(message: PublicMessage, positions: Map<string, string>, reads: ConversationReadCursorView[],
+export function createReceiptLabeler(positions: ReadonlyMap<string, string>, reads: ConversationReadCursorView[],
   deliveries: DeliveryCursor[], participantIds: string[], group: boolean) {
+  if (!reads.length && !deliveries.length) return () => "Sent";
   const peers = new Set(participantIds);
   const delivered = new Map(deliveries.filter(row => peers.has(row.userId)).map(row => [row.userId, row]));
-  let readCount = 0;
-  for (const read of reads) {
-    if (!peers.has(read.userId) || !read.lastReadMessageId) continue;
+  const deliveredPositions = [...delivered.values()].flatMap(row => row.lastDeliveredPosition ? [row.lastDeliveredPosition] : []);
+  const readBoundaries = reads.flatMap(read => {
+    if (!peers.has(read.userId) || !read.lastReadMessageId) return [];
     const delivery = delivered.get(read.userId);
     const position = positions.get(read.lastReadMessageId) ??
       (delivery?.lastDeliveredMessageId === read.lastReadMessageId ? delivery.lastDeliveredPosition : null);
-    if (read.lastReadMessageId === message.id || position && comparePosition(position, message.position) >= 0) readCount++;
-  }
-  if (readCount) return group ? `Read by ${readCount}` : "Read";
-  const deliveredCount = [...delivered.values()].filter(cursor => cursor.lastDeliveredPosition &&
-    comparePosition(cursor.lastDeliveredPosition, message.position) >= 0).length;
-  return deliveredCount ? group ? `Delivered to ${deliveredCount}` : "Delivered" : "Sent";
+    return [{ id: read.lastReadMessageId, position }];
+  });
+  return (message: PublicMessage) => {
+    let readCount = 0;
+    for (const { id, position } of readBoundaries) {
+      if (id === message.id || position && comparePosition(position, message.position) >= 0) readCount++;
+    }
+    if (readCount) return group ? "Read by " + readCount : "Read";
+    let deliveredCount = 0;
+    for (const position of deliveredPositions) {
+      if (comparePosition(position, message.position) >= 0) deliveredCount++;
+    }
+    return deliveredCount ? group ? "Delivered to " + deliveredCount : "Delivered" : "Sent";
+  };
+}
+
+export function receiptLabel(message: PublicMessage, positions: ReadonlyMap<string, string>, reads: ConversationReadCursorView[],
+  deliveries: DeliveryCursor[], participantIds: string[], group: boolean) {
+  return createReceiptLabeler(positions, reads, deliveries, participantIds, group)(message);
 }

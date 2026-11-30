@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Icon } from "./ui";
 
 export function useFilePreview(file?: File | null) {
@@ -14,21 +14,27 @@ export function useFilePreview(file?: File | null) {
   return preview?.file === file ? preview?.url : undefined;
 }
 
-export function MediaAsset({ src, kind, label, controls = false, onReady }: {
+type MediaAssetProps = {
   src: string | null;
   kind: "image" | "video";
   label: string;
   controls?: boolean;
   onReady?: () => void;
-}) {
+};
+
+export function MediaAsset(props: MediaAssetProps) {
+  return <MediaSource key={props.kind + ":" + (props.src ?? "")} {...props} />;
+}
+
+function MediaSource({ src, kind, label, controls = false, onReady }: MediaAssetProps) {
   const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [attempt, setAttempt] = useState(0);
   function loaded() { setStatus("ready"); onReady?.(); }
   return <div className="media-asset" data-status={status}>
     {src && status !== "failed" && (kind === "image"
       ? <img key={attempt} src={src} alt={label} decoding="async" onLoad={loaded} onError={() => setStatus("failed")} />
-      : <video key={attempt} src={src} aria-label={label} controls={controls} preload="metadata" playsInline
-        onLoadedMetadata={loaded} onError={() => setStatus("failed")} />)}
+      : <ManagedVideo key={attempt} src={src} label={label} controls={controls}
+        onReady={loaded} onError={() => setStatus("failed")} />)}
     {src && status === "loading" && <div className="media-placeholder" role="status">Loading media…</div>}
     {(!src || status === "failed") && <div className="media-placeholder media-failure">
       <Icon name={kind === "image" ? "image" : "video"} size={30} />
@@ -38,6 +44,28 @@ export function MediaAsset({ src, kind, label, controls = false, onReady }: {
       }}>Retry media</button>}
     </div>}
   </div>;
+}
+
+function ManagedVideo({ src, label, controls, onReady, onError }: {
+  src: string;
+  label: string;
+  controls: boolean;
+  onReady: () => void;
+  onError: () => void;
+}) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    element.src = src;
+    return () => {
+      element.pause();
+      element.removeAttribute("src");
+      element.load();
+    };
+  }, [src]);
+  return <video ref={ref} aria-label={label} controls={controls} preload="metadata" playsInline
+    onLoadedMetadata={onReady} onError={onError} />;
 }
 
 export function UploadProgress({ value }: { value: number | null }) {

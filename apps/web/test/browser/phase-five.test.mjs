@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
+import { updateFixture } from "../support/disposable-rc3.mjs";
 import { account, backend, control, native, registerNative, web } from "../support/accounts.mjs";
 import { openChromium } from "../support/chromium.mjs";
 
@@ -239,12 +238,14 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
     if (video) {
       await desktop.key("ArrowLeft", 37);
       await desktop.waitFor("document.querySelector('.viewer-stage video')?.readyState >= 1");
+      await desktop.evaluate("void (window.detachedFixtureVideo = document.querySelector('.viewer-stage video'))");
       await capture(desktop, "desktop-video-preview-dark");
     }
     await desktop.size(390);
     await desktop.theme("light");
     await desktop.click('[aria-label="Next media"]');
     await desktop.waitFor("!!document.querySelector('.viewer-stage .media-asset[data-status=ready] img')?.complete");
+    if (video) await desktop.waitFor("window.detachedFixtureVideo.paused && !window.detachedFixtureVideo.hasAttribute('src')");
     await capture(desktop, "mobile-media-viewer-light");
     await desktop.click('[aria-label="Next media"]');
     await desktop.waitFor("document.querySelector('.viewer-filename strong')?.textContent === 'north-reservoir.png'");
@@ -255,11 +256,18 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
   });
 
   await t.test("upload progress, cancellation and reload use the same verified file and message ID", async () => {
+    await desktop.evaluate(`(() => {
+      const revoke = URL.revokeObjectURL.bind(URL);
+      window.revokedFixturePreviews = [];
+      URL.revokeObjectURL = url => { window.revokedFixturePreviews.push(url); revoke(url); };
+    })()`);
     await desktop.file(".composer input[type=file]", "morning-photo.png", "image/png", photo);
     await desktop.waitFor("!!document.querySelector('.composer-preview')?.naturalWidth");
+    const previewUrl = await desktop.evaluate("document.querySelector('.composer-preview').src");
     await capture(desktop, "mobile-attachment-composer-light");
     await desktop.click('[aria-label="Remove attachment"]');
     await desktop.waitFor("!document.querySelector('.composer-attachment')");
+    await desktop.waitFor(`window.revokedFixturePreviews.includes(${JSON.stringify(previewUrl)})`);
     await desktop.file(".composer input[type=file]", "send-later.pdf", "application/pdf", pdf);
     const before = await control({ holdUpload: true });
     await desktop.click('[aria-label="Send attachment"]');
@@ -356,11 +364,9 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
     if (process.env.WEB_PHASE5_DISPOSABLE_EXPIRY === "1") {
       assert.equal(backend, "http://127.0.0.1:14480");
       assert.match(published.id, /^[a-f0-9-]{36}$/);
-      const database = process.env.WEB_TEST_DB_CONTAINER ?? "chatapp-web5-verification-postgres-1";
-      assert.match(database, /^chatapp-web[56]-verification-postgres-1$/);
-      await promisify(execFile)("docker", ["--context", "desktop-linux", "exec", database,
-        "psql", "-U", "messaging", "-d", "messaging", "-v", "ON_ERROR_STOP=1", "-c",
-        `UPDATE stories SET created_at=now()-interval '25 hours', expires_at=now()-interval '1 second' WHERE id='${published.id}'`], { windowsHide: true });
+      await updateFixture(
+        `UPDATE stories SET created_at=now()-interval '25 hours', expires_at=now()-interval '1 second' WHERE id='${published.id}'`,
+        "chatapp-web5-verification");
     } else {
       assert.equal((await native(`stories/${published.id}`, "DELETE", undefined, owner.accessToken)).status, 204);
     }

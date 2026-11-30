@@ -6,7 +6,7 @@ export async function startUpstream(origin) {
   const target = new URL(origin);
   if (target.hostname !== "127.0.0.1" || target.protocol !== "http:") throw new Error("Use a disposable loopback RC3 backend");
   const faults = { authUnavailable: false, refreshUnavailable: false, delayRefresh: false,
-    loseMessageResponse: false, historyUnavailable: false, messageWriteUnavailable: false, holdUpload: false };
+    loseMessageResponse: false, historyUnavailable: false, slowHistory: false, messageWriteUnavailable: false, holdUpload: false };
   const metrics = { refreshes: 0, lostResponses: 0, heldUploads: 0 };
   const server = createServer(async (req, res) => {
     try {
@@ -29,6 +29,7 @@ export async function startUpstream(origin) {
       }
       const history = /\/conversations\/[^/]+\/(messages|sync)$/.test(path) && req.method === "GET";
       const send = /\/conversations\/[^/]+\/(messages|attachments)$/.test(path) && req.method === "POST";
+      if (faults.slowHistory && history) await delay(650);
       if (faults.holdUpload && req.method === "POST" && (/\/attachments$/.test(path) || path === "/v1/stories/media")) {
         metrics.heldUploads++;
         await delay(1500);

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { CallView } from "../lib/calls/use-direct-call";
+import type { CallView } from "../lib/calls/view-store";
 import { Avatar, Icon } from "./ui";
 
 const statuses: Record<CallView["phase"], string> = {
@@ -52,7 +52,7 @@ export function CallPanel({ call, name, onAccept, onEnd, onResume, onCamera }: {
   const [canFullscreen, setCanFullscreen] = useState(false);
   const [controlError, setControlError] = useState("");
   const isVideo = call.kind === "video";
-  const hasCamera = call.local?.getVideoTracks().some(track => track.readyState === "live");
+  const { hasCamera } = call;
   const incoming = call.phase === "incoming";
   const kind = isVideo ? "Video call" : "Voice call";
 

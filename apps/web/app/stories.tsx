@@ -21,6 +21,7 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
   const [feed, setFeed] = useState<Feed>({ stories: [], nextCursor: null });
   const [mode, setMode] = useState<"feed" | "new" | "privacy">("feed");
   const [selected, setSelected] = useState<PublicStory | null>(null);
+  const [viewerEntryFocus, setViewerEntryFocus] = useState<number | null>(0);
   const [viewers, setViewers] = useState<{ user: PublicUser; viewedAt: string }[] | null>(null);
   const [viewerCursor, setViewerCursor] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -128,7 +129,7 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
     setError("This story has expired or is no longer available.");
   }
 
-  function open(story: PublicStory) {
+  function open(story: PublicStory, entryFocus: number | null = 0) {
     if (busy || opening.current) return;
     opening.current = true;
     setBusy(true); setError(""); setFeedback(""); setViewProblem(false);
@@ -144,8 +145,8 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
             setViewProblem(true);
           }
         }
+        setViewerEntryFocus(entryFocus);
         setSelected(fresh); setViewers(null); setViewerCursor(null); setConfirmDelete(false);
-        requestAnimationFrame(() => (document.querySelector(".story-view-top button") as HTMLButtonElement | null)?.focus());
       } catch (caught) {
         if (caught instanceof ApiError && [401, 403, 404, 410].includes(caught.status)) unavailable(story.id);
         else setError("Couldn't open this story. Try again.");
@@ -165,7 +166,7 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
   const index = selected ? feed.stories.findIndex(story => story.id === selected.id) : -1;
   return <ChatDialog title="Stories" presentation={selected ? "story" : "modal"} onClose={() => { if (!busy) onClose(); }}>
     <div className="dialog-content-stack" aria-busy={busy || loading}>
-      {!selected && <div className="account-tabs" aria-label="Story sections">
+      {!selected && <div className="account-tabs" role="group" aria-label="Story sections">
         {(["feed", "new", "privacy"] as const).map(value => <button key={value} type="button" aria-pressed={mode === value} disabled={busy} onClick={() => {
           setMode(value); setError(""); setFeedback(""); setReturnToPost(false);
         }}>{value === "feed" ? "Feed" : value === "new" ? "New story" : "Audience"}</button>)}
@@ -189,9 +190,12 @@ export function StoriesDialog({ userId, onClose }: { userId: string; onClose: ()
         }, "Couldn't load more stories.")}>More stories</button>}
       </>}
       {selected && <>
-        <StoryViewer key={selected.id} story={selected} index={index} count={feed.stories.length} busy={busy} interacting={!!viewers || confirmDelete}
+        <StoryViewer key={selected.id} story={selected} index={index} count={feed.stories.length} busy={busy} interacting={!!viewers || confirmDelete} entryFocus={viewerEntryFocus}
           onBack={() => { const id = selected.id; setSelected(null); setError(""); requestAnimationFrame(() => document.getElementById(`story-${id}`)?.focus()); }}
-          onStep={direction => { const item = feed.stories[index + direction]; if (item) open(item); }}
+          onStep={(direction, manual) => {
+            const item = feed.stories[index + direction];
+            if (item) open(item, manual ? direction : null);
+          }}
           onExpired={() => unavailable(selected.id)} />
         {viewProblem && <div className="notice-stack"><p className="field-hint" role="status">Couldn’t record this view yet.</p>
           <button className="quiet-button" type="button" disabled={busy} onClick={() => open(selected)}>Retry view confirmation</button></div>}

@@ -6,15 +6,15 @@ import dynamic from "next/dynamic";
 import type { ConversationPage, ConversationReadCursorEvent, ConversationSummary, MessageDeletedEvent, MessagePage, MessageReactionEvent, PublicMessage, PublicUser } from "@messaging/contracts";
 import { ChatDialog } from "./chat-dialog";
 import { ChatSettings, type ProfileFields } from "./chat-settings";
-import { CallHistory } from "./call-history";
+import { CallHistoryView, CallOverlay, CallStartButtons } from "./call-workspace";
 import { ConversationDetails, InvitationDialog } from "./conversation-details";
-import { CallPanel } from "./direct-call";
 import { useDirectCall } from "../lib/calls/use-direct-call";
 import { mergeMessages } from "../lib/message-history";
 import { api } from "../lib/client-api";
 import { Avatar, ContextActions, Icon, SkeletonList } from "./ui";
 import { ThemePicker } from "./appearance";
-import { timeLabel, TimelineMessages } from "./message-row";
+import { TimelineMessages } from "./message-row";
+import { InboxRows, type InboxEntry } from "./inbox-rows";
 import { AuthScreen } from "./auth-screen";
 import { authError } from "../lib/user-errors";
 import { ApiError } from "../lib/http-error";
@@ -214,12 +214,18 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const selected = conversations.find(item => item.id === selectedId) ?? null;
   const signals = useConversationSignals(workspace === "chats" && historyState !== "denied" && selected ? selected.id : null,
     userId, liveSocket, socketOnline, connectionVersion);
+  const inboxEntries = useMemo<InboxEntry[]>(() => conversations.map(conversation => {
+    const name = conversationName(conversation, userId);
+    const peer = conversation.type === "direct" ? conversation.participants.find(person => person.id !== userId) : undefined;
+    return { id: conversation.id, type: conversation.type, name, avatar: peer?.avatarUrl,
+      searchName: name.toLowerCase(), searchSubtitle: conversationSubtitle(conversation, userId).toLowerCase() };
+  }), [conversations, userId]);
   const visibleConversations = useMemo(() => {
     const query = sidebarQuery.trim().toLowerCase();
-    return conversations.filter(conversation => (filter === "all" || conversation.type === "group") &&
-      (conversationName(conversation, user.id).toLowerCase().includes(query) ||
-       conversationSubtitle(conversation, user.id).toLowerCase().includes(query)));
-  }, [conversations, filter, sidebarQuery, user.id]);
+    if (filter === "all" && !query) return inboxEntries;
+    return inboxEntries.filter(entry => (filter === "all" || entry.type === "group") &&
+      (entry.searchName.includes(query) || entry.searchSubtitle.includes(query)));
+  }, [inboxEntries, filter, sidebarQuery]);
 
   const addConversation = useCallback((conversation: ConversationSummary) => {
     knownConversations.current.add(conversation.id);
@@ -241,10 +247,13 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       const byId = new Map(updated.map(message => [message.id, message]));
       return { ...current, [conversationId]: updated.map(message => {
         if (!message.replyToMessageId) return message;
-        if (hidden?.has(message.replyToMessageId)) return { ...message, replyTo: null };
+        const quote = message.replyTo;
+        if (hidden?.has(message.replyToMessageId)) return quote ? { ...message, replyTo: null } : message;
         const target = byId.get(message.replyToMessageId);
-        return target ? { ...message, replyTo: { id: target.id, senderId: target.senderId, content: target.content,
-          deletedAt: target.deletedAt } } : message;
+        if (!target || quote?.id === target.id && quote.senderId === target.senderId &&
+          quote.content === target.content && quote.deletedAt === target.deletedAt) return message;
+        return { ...message, replyTo: { id: target.id, senderId: target.senderId, content: target.content,
+          deletedAt: target.deletedAt } };
       }) };
     });
   }, [confirmSends]);
@@ -285,7 +294,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     ids.forEach(id => hidden.add(id));
     hiddenMessages.current.set(conversationId, hidden);
     setTimelines(current => ({ ...current, [conversationId]: (current[conversationId] ?? []).filter(item => !hidden.has(item.id))
-      .map(item => item.replyToMessageId && hidden.has(item.replyToMessageId) ? { ...item, replyTo: null } : item) }));
+      .map(item => item.replyTo && item.replyToMessageId && hidden.has(item.replyToMessageId) ? { ...item, replyTo: null } : item) }));
     setReplyTarget(current => current && current.conversationId === conversationId && hidden.has(current.id) ? null : current);
   }, []);
 
@@ -579,12 +588,12 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     if (followTail.current) bottomRef.current?.scrollIntoView({ block: "end", behavior: "instant" });
   }, [mobileChatOpen, newestMessageId, pendingCount, selectedId, workspace]);
 
-  function navigate(view: Workspace, conversationId?: string) {
+  const navigate = useCallback((view: Workspace, conversationId?: string) => {
     const hash = conversationId ? `#chat/${conversationId}` : `#${view}`;
     if (window.location.hash !== hash) window.location.hash = hash;
     setWorkspace(view);
     setMobileChatOpen(Boolean(conversationId));
-  }
+  }, []);
 
   async function loadOlder() {
     const id = selectedId;
@@ -687,7 +696,11 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       current.length >= 100 ? current : [...current, id]);
   }, []);
 
-  const pickedMessages = messages.filter(message => selectedMessages.includes(message.id) && !message.deletedAt);
+  const pickedMessages = useMemo(() => {
+    if (!selectedMessages.length) return noMessages;
+    const ids = new Set(selectedMessages);
+    return messages.filter(message => ids.has(message.id) && !message.deletedAt);
+  }, [messages, selectedMessages]);
 
   async function copySelected() {
     const text = pickedMessages.map(message => message.content).filter(Boolean).join("\n");
@@ -781,20 +794,18 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     finally { setWorking(false); }
   }
 
-  function selectConversation(conversationId: string) {
-    if (selectedId === conversationId) setConnectionVersion(version => version + 1);
+  const selectConversation = useCallback((conversationId: string) => {
+    if (selectedRef.current === conversationId) setConnectionVersion(version => version + 1);
     setSelectedId(conversationId);
     clearUnread(conversationId);
     navigate("chats", conversationId);
-  }
+  }, [clearUnread, navigate]);
 
   function handleComposerKey(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing &&
         !window.matchMedia("(pointer: coarse)").matches) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
   }
 
-  const callConversation = call.view && conversations.find(row => row.id === call.view?.conversationId);
-  const callName = callConversation ? conversationName(callConversation, user.id) : "Chat contact";
   const closedChat = historyState === "denied" || selected?.type === "direct" && selected.participants.length < 2;
   const pendingMessages = Object.values(outbox).filter(entry => entry.conversationId === selectedId)
     .sort((a, b) => a.at - b.at);
@@ -849,20 +860,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         <button className="quiet-button" type="button" aria-pressed={filter === "groups"} onClick={() => setFilter("groups")}>Groups</button>
       </div>
       <div className="conversation-list" role="list" aria-label="Conversations">
-        {visibleConversations.map(conversation => {
-          const name = conversationName(conversation, user.id);
-          const latest = timelines[conversation.id]?.at(-1);
-          const preview = latest?.deletedAt ? "Message deleted" : latest?.content || latest?.attachment?.fileName ||
-            (conversation.type === "group" ? "Group conversation" : "Start a conversation");
-          const localDraft = drafts[conversation.id]?.content.trim();
-          const peer = conversation.type === "direct" ? conversation.participants.find(person => person.id !== user.id) : undefined;
-          return <div role="listitem" key={conversation.id}><button className={`conversation-row ${selectedId === conversation.id ? "selected" : ""}`} type="button"
-            aria-current={selectedId === conversation.id ? "true" : undefined} onClick={() => selectConversation(conversation.id)}>
-            <Avatar name={name} src={peer?.avatarUrl} size="lg" />
-            <span className="conversation-copy"><span className="conversation-title">{name}</span><span className={`conversation-preview${localDraft ? " is-draft" : ""}`}>{localDraft ? `Draft · ${localDraft}` : preview}</span></span>
-            <span className="conversation-meta">{latest && <time dateTime={latest.createdAt}>{timeLabel(latest.createdAt)}</time>}{unread[conversation.id] ? <b className="unread-count" aria-label={`${unread[conversation.id]} unread`}>{unread[conversation.id]}</b> : null}</span>
-          </button></div>;
-        })}
+        <InboxRows entries={visibleConversations} selectedId={selectedId} timelines={timelines}
+          drafts={drafts} unread={unread} onSelect={selectConversation} />
         {!visibleConversations.length && inboxState === "loading" && <SkeletonList label="Loading conversations…" />}
         {inboxState === "failed" && <div className="empty-list" role="status"><strong>Conversations couldn't load.</strong><button type="button" className="text-button" onClick={() => retryInbox.current()}>Retry conversations</button></div>}
         {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name={filter === "groups" ? "users" : "search"} size={22} /></span><strong>{sidebarQuery ? "No matches" : filter === "groups" ? "No groups yet" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : filter === "groups" ? "Create a group or join with an invite." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal(filter === "groups" ? "group" : "chat")}>{filter === "groups" ? "Create a group" : "Find someone"}</button>}</div>}
@@ -879,9 +878,9 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         {sessionUnavailable ? <button type="button" className="text-button" onClick={checkSession}>Retry session</button>
           : canRetryConnection && <button type="button" className="text-button" onClick={() => retryConnection.current()}>Retry connection</button>}
       </div>}
-      {workspace === "calls" ? <CallHistory userId={user.id} online={socketOnline} calling={!!call.view} historyVersion={call.historyVersion}
+      {workspace === "calls" ? <CallHistoryView call={call} userId={user.id} online={socketOnline}
         contactName={id => { const chat = conversations.find(row => row.id === id); return chat && chat.participants.length > 1 ? conversationName(chat, user.id) : undefined; }}
-        onOpenChat={selectConversation} onCall={(id, kind) => void call.start(id, kind)} />
+        onOpenChat={selectConversation} />
       : workspace === "settings" ? <ChatSettings user={user} compact={compact} onDensityChange={changeDensity} onSave={saveProfile} onSignOut={logout}
         onDeleted={() => { queue.clear(); announceBrowserSessionChange(); clearAccount("Your account was deleted."); }}
         onPasswordChanged={() => { announceBrowserSessionChange(); clearAccount("Password changed. Sign in again to continue."); }} />
@@ -894,8 +893,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           </div>
           <div className="header-tools">
             {selected.type === "direct" && !closedChat && <>
-              <button className="icon-button chat-tool" type="button" aria-label="Voice call" title="Voice call" disabled={!socketOnline || !!call.view} onClick={() => void call.start(selected.id, "voice")}><Icon name="phone" /></button>
-              <button className="icon-button chat-tool" type="button" aria-label="Video call" title="Video call" disabled={!socketOnline || !!call.view} onClick={() => void call.start(selected.id, "video")}><Icon name="video" /></button>
+              <CallStartButtons call={call} conversationId={selected.id} online={socketOnline} />
             </>}
             <button className="icon-button chat-tool" type="button" aria-label="Select messages" title="Select messages" aria-pressed={selecting} disabled={!messages.some(message => !message.deletedAt)} onClick={() => { setSelecting(!selecting); setSelectedMessages([]); }}><Icon name="select" /></button>
             <button className="icon-button chat-tool details-button" type="button" aria-label="Conversation details" title="Conversation details" onClick={() => setDetailsOpen(true)}><Icon name="more" /></button>
@@ -916,8 +914,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
         </div>}
         <div className="transcript"><div ref={scrollRef} className="message-scroll" tabIndex={0} aria-label="Messages" aria-busy={historyLoading || olderLoading} onScroll={event => {
           const list = event.currentTarget;
-          followTail.current = list.scrollHeight - list.scrollTop - list.clientHeight < 96;
-          setAwayFromTail(!followTail.current);
+          const nearTail = list.scrollHeight - list.scrollTop - list.clientHeight < 96;
+          if (followTail.current === nearTail) return;
+          followTail.current = nearTail;
+          setAwayFromTail(!nearTail);
         }}>
           {!!olderCursors[selected.id] && <div className="chat-date"><button className="quiet-button" type="button" disabled={olderLoading} onClick={() => void loadOlder()}>{olderLoading ? "Loading…" : "Load earlier messages"}</button></div>}
           {!messages.length && historyLoading && <SkeletonList label="Loading messages…" history />}
@@ -1033,7 +1033,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     </section>
 
     {notice && <div className="app-toast" role="status"><span>{notice}</span><button className="icon-button" type="button" aria-label="Dismiss message" onClick={() => setNotice("")}><Icon name="close" size={16} /></button></div>}
-    {call.view && <CallPanel key={call.view.callId} call={call.view} name={callName} onAccept={call.accept} onEnd={call.end} onResume={call.resume} onCamera={call.camera} />}
+    <CallOverlay call={call} conversations={conversations} userId={user.id} />
     {detailsOpen && selected && <ConversationDetails conversation={selected} userId={user.id} onClose={() => setDetailsOpen(false)}
       membershipVersion={`${membershipVersions[selected.id] ?? 0}:${connectionVersion}`} messages={messages}
       hasOlder={!!olderCursors[selected.id]} olderLoading={olderLoading} onLoadOlder={loadOlder} historyLoading={historyLoading}
