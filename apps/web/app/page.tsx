@@ -217,7 +217,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const inboxEntries = useMemo<InboxEntry[]>(() => conversations.map(conversation => {
     const name = conversationName(conversation, userId);
     const peer = conversation.type === "direct" ? conversation.participants.find(person => person.id !== userId) : undefined;
-    return { id: conversation.id, type: conversation.type, name, avatar: peer?.avatarUrl,
+    return { id: conversation.id, type: conversation.type, name, avatar: peer?.avatarUrl, createdAt: conversation.createdAt,
       searchName: name.toLowerCase(), searchSubtitle: conversationSubtitle(conversation, userId).toLowerCase() };
   }), [conversations, userId]);
   const visibleConversations = useMemo(() => {

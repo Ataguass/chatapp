@@ -175,3 +175,45 @@ test("direct message actions and voluntary group leave work through the web work
   const history = await native("conversations/" + groupId + "/messages", "GET", undefined, peer.accessToken);
   assert.ok([403, 404].includes(history.status));
 });
+
+test("new messages move their inbox conversation to the top without switching chats", { timeout: 45_000 }, async t => {
+  const login = account();
+  const viewer = await registerNative({ ...login, displayName: "Inbox Viewer" });
+  const sender = await registerNative({ ...account(), displayName: "Inbox Sender" });
+  const create = async (path, body) => {
+    const result = await native(path, "POST", body, sender.accessToken);
+    assert.equal(result.status, 201);
+    return result.json();
+  };
+  const send = (conversationId, content) => create("conversations/" + conversationId + "/messages",
+    { clientMessageId: randomUUID(), content });
+  const direct = await create("conversations/direct", { userId: viewer.user.id });
+  await send(direct.id, "Earlier direct message");
+  const group = await create("conversations/groups", { title: "Inbox Ordering Group", userIds: [viewer.user.id] });
+  await send(group.id, "Earlier group message");
+
+  const browser = await launchEngine("chromium");
+  t.after(() => browser.close());
+  const context = await browser.newContext({ ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"),
+    viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  await page.goto(web + "/#chat/" + direct.id);
+  await signIn(page, login);
+  await page.locator(".message-line").getByText("Earlier direct message", { exact: true }).waitFor();
+  await page.locator(".conversation-title").getByText("Inbox Ordering Group", { exact: true }).click();
+  await page.locator(".message-line").getByText("Earlier group message", { exact: true }).waitFor();
+  const titles = page.locator(".conversation-title");
+  const heading = page.locator(".chat-heading h2");
+  assert.equal(await titles.first().textContent(), "Inbox Ordering Group");
+
+  await send(direct.id, "New direct message");
+  const directRow = page.locator(".conversation-row").filter({ has: page.getByText("Inbox Sender", { exact: true }) });
+  await directRow.getByText("New direct message", { exact: true }).waitFor();
+  await directRow.locator(".unread-count").waitFor();
+  assert.equal(await titles.first().textContent(), "Inbox Sender", "latest incoming message moves its chat to the top");
+  assert.equal(await heading.textContent(), "Inbox Ordering Group");
+
+  await send(group.id, "New group message");
+  await page.locator(".message-line").getByText("New group message", { exact: true }).waitFor();
+  assert.equal(await titles.first().textContent(), "Inbox Ordering Group", "a newer group message moves it back to the top");
+});

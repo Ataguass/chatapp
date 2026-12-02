@@ -10,6 +10,7 @@ export type InboxEntry = {
   type: ConversationSummary["type"];
   name: string;
   avatar?: string | null;
+  createdAt: string;
   searchName: string;
   searchSubtitle: string;
 };
@@ -22,8 +23,12 @@ export const InboxRows = memo(function InboxRows({ entries, selectedId, timeline
   unread: Record<string, number>;
   onSelect: (id: string) => void;
 }) {
-  return entries.map(({ id, type, name, avatar }) => {
-    const latest = timelines[id]?.at(-1);
+  const ordered = entries.map(entry => {
+    const latest = timelines[entry.id]?.at(-1);
+    return { entry, latest, activity: Date.parse(latest?.createdAt ?? entry.createdAt) };
+  }).sort((left, right) => right.activity - left.activity);
+
+  return ordered.map(({ entry: { id, type, name, avatar }, latest }) => {
     const preview = latest?.deletedAt ? "Message deleted" : latest?.content || latest?.attachment?.fileName ||
       (type === "group" ? "Group conversation" : "Start a conversation");
     return <InboxRow key={id} id={id} name={name} avatar={avatar} selected={selectedId === id}
