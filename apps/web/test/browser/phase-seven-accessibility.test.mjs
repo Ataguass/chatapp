@@ -209,27 +209,31 @@ test("WCAG rule scans, keyboard operation and viewport regression on populated R
     // At 200% desktop browser zoom, a 640×1100 window lays out in a 320×550 CSS px viewport.
     // Scaling the body with CSS zoom would instead double 100dvh inside the original viewport.
     const sizes = [...viewportWidths.map(width => [width, 900, 1]), [844, 390, 1], [390, 474, 1], [320, 550, 2]];
-    for (const [width, height, zoom] of sizes) {
-      await page.setViewportSize({ width, height });
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      const result = await page.evaluate(() => {
-        const composer = document.querySelector(".composer textarea");
-        const send = document.querySelector(".send-button");
-        const transcript = document.querySelector(".message-scroll");
-        const within = element => {
-          const box = element.getBoundingClientRect();
-          return box.width > 0 && box.height > 0 && box.left >= -1 && box.right <= innerWidth + 1 && box.bottom <= innerHeight + 1;
-        };
-        return { documentFits: document.documentElement.scrollWidth <= innerWidth + 1, composerFits: within(composer),
-          sendFits: within(send), transcriptFits: transcript.scrollWidth <= transcript.clientWidth + 1,
-          sendWidth: Math.round(send.getBoundingClientRect().width), sendHeight: Math.round(send.getBoundingClientRect().height),
-          sendBottom: Math.round(send.getBoundingClientRect().bottom), actualHeight: innerHeight };
-      });
-      viewportResults.push({ width, height, equivalentDesktopZoom: zoom, ...result });
-      if (!baseline) {
-        assert.deepEqual([result.documentFits, result.composerFits, result.sendFits, result.transcriptFits], [true, true, true, true],
-          width + "x" + height + " CSS px" + (zoom === 2 ? " for the 200% desktop zoom equivalent" : ""));
-        assert.ok(result.sendWidth >= 44 && result.sendHeight >= 44, "Composer send target is at least 44 CSS px");
+    for (const theme of ["dark", "light"]) {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await setTheme(page, theme);
+      for (const [width, height, zoom] of sizes) {
+        await page.setViewportSize({ width, height });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const result = await page.evaluate(() => {
+          const composer = document.querySelector(".composer textarea");
+          const send = document.querySelector(".send-button");
+          const transcript = document.querySelector(".message-scroll");
+          const within = element => {
+            const box = element.getBoundingClientRect();
+            return box.width > 0 && box.height > 0 && box.left >= -1 && box.right <= innerWidth + 1 && box.bottom <= innerHeight + 1;
+          };
+          return { documentFits: document.documentElement.scrollWidth <= innerWidth + 1, composerFits: within(composer),
+            sendFits: within(send), transcriptFits: transcript.scrollWidth <= transcript.clientWidth + 1,
+            sendWidth: Math.round(send.getBoundingClientRect().width), sendHeight: Math.round(send.getBoundingClientRect().height),
+            sendBottom: Math.round(send.getBoundingClientRect().bottom), actualHeight: innerHeight };
+        });
+        viewportResults.push({ theme, width, height, equivalentDesktopZoom: zoom, ...result });
+        if (!baseline) {
+          assert.deepEqual([result.documentFits, result.composerFits, result.sendFits, result.transcriptFits], [true, true, true, true],
+            theme + " " + width + "x" + height + " CSS px" + (zoom === 2 ? " for the 200% desktop zoom equivalent" : ""));
+          assert.ok(result.sendWidth >= 44 && result.sendHeight >= 44, "Composer send target is at least 44 CSS px");
+        }
       }
     }
     await page.setViewportSize({ width: 844, height: 390 });

@@ -32,11 +32,14 @@
 .conversation-row:not(.selected) { background: transparent; }
 .conversation-row:hover:not(.selected) { background: var(--hover); }
 .conversation-row.selected { color: var(--ink); background: var(--selected); }
+.conversation-preview.is-typing { color: var(--green); }
+.conversation-meta-top { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.inbox-muted { display: inline-flex; align-items: center; }
 .sidebar-bottom { min-height: 37px; padding-inline: 13px; }
 .inbox-resize { position: absolute; z-index: 5; inset: 0 -4px 0 auto; width: 8px; cursor: col-resize; touch-action: none; }
 .inbox-resize:hover, .inbox-resize:focus-visible { background: var(--primary); }
 .inbox-resize:focus-visible { outline-offset: -2px; }
-.chat-header { min-height: 62px; padding-inline: 16px; }
+.chat-header { min-height: 62px; padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
 .chat-identity { position: relative; display: flex; flex: 1; align-items: center; min-width: 0; gap: 10px; }
 .chat-identity .avatar { flex: none; width: 39px; height: 39px; }
 .chat-heading h2 { margin-bottom: 2px; }

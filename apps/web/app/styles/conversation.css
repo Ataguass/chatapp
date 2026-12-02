@@ -17,7 +17,7 @@
 .message-bubble.with-inline-time { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
 .with-inline-time > p { min-width: 0; }
 .message-bubble .message-time { min-width: 0; align-items: center; margin-top: 3px; padding: 0; gap: 5px; }
-.with-inline-time > .message-time { flex: none; margin: 0 0 0 auto; }
+.with-inline-time > .message-time { flex: none; margin: 0; margin-inline-start: auto; }
 .mine .message-time { color: var(--outgoing-muted); }
 .message-check { display: inline-flex; align-items: center; flex: none; }
 .message-check.is-read { color: var(--read-receipt); }
@@ -47,7 +47,11 @@
 .composer textarea { min-height: 42px; padding: 10px 7px; }
 .composer :is(.attach-button, .send-button, .composer-emoji > summary) { border-radius: 8px; }
 @media (pointer: coarse) { .composer textarea { min-height: 44px; } }
+@media (forced-colors: active) {
+  .message-bubble, .mine .message-bubble { border: 1px solid CanvasText; }
+  .message-line .message-menu { opacity: 1; }
+}
 @media (max-width: 760px) {
   .message-scroll { padding: 10px max(10px, env(safe-area-inset-right)) 10px max(10px, env(safe-area-inset-left)); }
-  .composer { width: calc(100% - 14px); }
+  .composer { width: calc(100% - 14px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
 }

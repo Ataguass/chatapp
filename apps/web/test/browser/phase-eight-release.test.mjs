@@ -176,6 +176,16 @@ test("direct message actions and voluntary group leave work through the web work
   await page.locator(".chat-heading h2").filter({ hasText: "Weekend route planning" }).waitFor();
   const groupId = new URL(page.url()).hash.replace("#chat/", "");
   assert.match(groupId, /^[a-f0-9-]{36}$/);
+  const profile = page.getByRole("button", { name: "Open conversation profile" });
+  await profile.click();
+  const ownerDetails = page.getByRole("dialog", { name: "Group details" });
+  const mute = ownerDetails.getByRole("switch", { name: "Mute notifications for this chat" });
+  await mute.click();
+  await ownerDetails.getByText("Conversation muted.", { exact: true }).waitFor();
+  assert.equal(await mute.isChecked(), true);
+  await ownerDetails.getByRole("button", { name: "Close", exact: true }).click();
+  await page.locator(".conversation-row").filter({ hasText: "Weekend route planning" })
+    .getByRole("img", { name: "Notifications muted" }).waitFor({ timeout: 4000 });
   const guest = await (await browser.newContext(options)).newPage();
   await guest.goto(web + "/#chat/" + groupId);
   await signIn(guest, peerLogin);

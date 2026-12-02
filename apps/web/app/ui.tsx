@@ -28,6 +28,7 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     pause: <><path d="M9 5v14m6-14v14"/></>,
     play: <path d="m8 5 11 7-11 7z"/>,
     smile: <><circle cx="12" cy="12" r="9"/><path d="M8 14c1.5 2.7 6.5 2.7 8 0M9 9h.01m6 0h.01"/></>,
+    mute: <><path d="M18 8a6 6 0 0 0-8-5m-4 7c0 4-1 7-3 8h18l-2-1m-9 4a2 2 0 0 0 4 0M3 3l18 18" /></>,
     alert: <><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 3h.01"/></>,
     copy: <><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></>,
     check: <path d="m5 12 4 4 10-10"/>,

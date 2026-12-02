@@ -11,7 +11,7 @@ import { ConversationMedia } from "./conversation-media";
 type Member = { user: PublicUser; role: "owner" | "admin" | "member" };
 type Invite = { id: string; expiresAt: string; maxUses: number; useCount: number; revokedAt: string | null };
 
-export function ConversationDetails({ conversation, userId, membershipVersion, messages, hasOlder, olderLoading, historyLoading, onLoadOlder, onOpenMedia, onClose, onUpdated, onLeft }: {
+export function ConversationDetails({ conversation, userId, membershipVersion, messages, hasOlder, olderLoading, historyLoading, onLoadOlder, onOpenMedia, onClose, onUpdated, onLeft, onNotificationChange }: {
   conversation: ConversationSummary;
   userId: string;
   membershipVersion: string;
@@ -24,6 +24,7 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
   onClose: () => void;
   onUpdated: (conversation: ConversationSummary) => void;
   onLeft: () => void;
+  onNotificationChange: (id: string, muted: boolean) => void;
 }) {
   const path = `conversations/${conversation.id}`;
   const group = conversation.type === "group";
@@ -56,7 +57,12 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
     const controller = new AbortController();
     const { signal } = controller;
     void api<{ pushMuted: boolean }>(`${path}/settings`, { signal })
-      .then(value => { if (!signal.aborted) setSettings(value); })
+      .then(value => {
+        if (!signal.aborted) {
+          setSettings(value);
+          onNotificationChange(conversation.id, value.pushMuted);
+        }
+      })
       .catch(() => { if (!signal.aborted) setError("Couldn't load conversation settings."); });
     if (group) {
       setMemberLoadFailed(false);
@@ -69,7 +75,7 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
         });
     }
     return () => controller.abort();
-  }, [group, path, loadedVersion]);
+  }, [conversation.id, group, path, loadedVersion, onNotificationChange]);
 
   useEffect(() => {
     if (!manages) return;
@@ -131,7 +137,9 @@ export function ConversationDetails({ conversation, userId, membershipVersion, m
           const next = await api<{ pushMuted: boolean }>(`${path}/settings`, {
             method: "PATCH", body: JSON.stringify({ pushMuted: muted }),
           });
-          setSettings(next); setFeedback(muted ? "Conversation muted." : "Conversation unmuted.");
+          setSettings(next);
+          onNotificationChange(conversation.id, next.pushMuted);
+          setFeedback(muted ? "Conversation muted." : "Conversation unmuted.");
         }, "Couldn't update notifications.");
       }} /> Mute notifications for this chat</label>}
       {group && <>

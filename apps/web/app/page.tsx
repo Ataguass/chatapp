@@ -89,6 +89,10 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const observedPositions = useRef(new Map<string, string>());
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "unread" | "groups">("all");
+  const [mutedChats, setMutedChats] = useState<Record<string, boolean>>({});
+  const rememberMute = useCallback((id: string, muted: boolean) => {
+    setMutedChats(current => current[id] === muted ? current : { ...current, [id]: muted });
+  }, []);
   const [inboxWidth, setInboxWidth] = useInboxWidth();
   const [modal, setModal] = useState<ModalMode>(null);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
@@ -819,6 +823,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const actionDownload = actionMessage?.attachment && !actionMessage.deletedAt
     ? privateMediaUrl(actionMessage.attachment.downloadPath) : null;
   const typingMembers = selected?.participants.filter(person => signals.typing.includes(person.id)) ?? [];
+  const typingText = typingMembers.length > 1 ? `${typingMembers.length} people typing…`
+    : typingMembers[0] ? `${typingMembers[0].displayName} is typing…` : null;
   const draftQueued = !!draftRecord && pendingMessages.some(entry => entry.draftVersion === draftRecord.version);
   const attachmentDraft = selectedId ? chosenFiles[selectedId] : undefined;
   const filePreview = useFilePreview(attachmentDraft);
@@ -877,7 +883,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       </div>
       <div className="conversation-list" role="list" aria-label="Conversations">
         <InboxRows entries={visibleConversations} selectedId={selectedId} timelines={timelines}
-          drafts={drafts} unread={unread} onSelect={selectConversation} />
+          drafts={drafts} unread={unread} muted={mutedChats} typingId={typingText ? selectedId : null}
+          typingText={typingText} onSelect={selectConversation} />
         {!visibleConversations.length && inboxState === "loading" && <SkeletonList label="Loading conversations…" />}
         {inboxState === "failed" && <div className="empty-list" role="status"><strong>Conversations couldn't load.</strong><button type="button" className="text-button" onClick={() => retryInbox.current()}>Retry conversations</button></div>}
         {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name={filter === "groups" ? "users" : "search"} size={22} /></span><strong>{sidebarQuery ? "No matches" : filter === "groups" ? "No groups yet" : filter === "unread" ? "You’re all caught up" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : filter === "groups" ? "Create a group or join with an invite." : filter === "unread" ? "New messages will appear here." : "Start a chat and say hello."}</p>{!sidebarQuery && filter !== "unread" && <button type="button" className="text-button" onClick={() => setModal(filter === "groups" ? "group" : "chat")}>{filter === "groups" ? "Create a group" : "Find someone"}</button>}</div>}
@@ -907,7 +914,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           <div className="chat-identity">
             <Avatar name={conversationName(selected, user.id)} src={selected.type === "direct" ? selected.participants.find(person => person.id !== user.id)?.avatarUrl : undefined} size="md" />
             <div className="chat-heading"><h2>{conversationName(selected, user.id)}</h2>
-            <span className={typingMembers.length ? "is-typing" : undefined} aria-live="polite">{typingMembers.length ? typingMembers.length > 1 ? `${typingMembers.length} people typing…` : `${typingMembers[0].displayName} is typing…` : conversationSubtitle(selected, user.id)}</span>
+            <span className={typingMembers.length ? "is-typing" : undefined} aria-live="polite">{typingText ?? conversationSubtitle(selected, user.id)}</span>
             </div>
             <button className="identity-action" type="button" aria-label="Open conversation profile" onClick={() => setDetailsOpen(true)} />
           </div>
@@ -1054,7 +1061,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
 
     {notice && <div className="app-toast" role="status"><span>{notice}</span><button className="icon-button" type="button" aria-label="Dismiss message" onClick={() => setNotice("")}><Icon name="close" size={16} /></button></div>}
     <CallOverlay call={call} conversations={conversations} userId={user.id} />
-    {detailsOpen && selected && <ConversationDetails conversation={selected} userId={user.id} onClose={() => setDetailsOpen(false)}
+    {detailsOpen && selected && <ConversationDetails conversation={selected} userId={user.id} onNotificationChange={rememberMute} onClose={() => setDetailsOpen(false)}
       membershipVersion={`${membershipVersions[selected.id] ?? 0}:${connectionVersion}`} messages={messages}
       hasOlder={!!olderCursors[selected.id]} olderLoading={olderLoading} onLoadOlder={loadOlder} historyLoading={historyLoading}
       onOpenMedia={setMediaSelection}
