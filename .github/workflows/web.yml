@@ -72,6 +72,8 @@ jobs:
           pnpm --filter @messaging/web test:a11y
           bash apps/web/test/support/rc3-ci-fixture.sh "$RC3_FIXTURE" reset
           pnpm --filter @messaging/web test:compat
+          bash apps/web/test/support/rc3-ci-fixture.sh "$RC3_FIXTURE" reset
+          pnpm --filter @messaging/web test:release
       - name: Stop the disposable fixture
         if: always()
         run: bash apps/web/test/support/rc3-ci-fixture.sh "$RC3_FIXTURE" stop

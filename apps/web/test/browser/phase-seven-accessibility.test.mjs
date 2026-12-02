@@ -234,6 +234,17 @@ test("WCAG rule scans, keyboard operation and viewport regression on populated R
     }
     await page.setViewportSize({ width: 844, height: 390 });
     await capture(page, engine, "landscape-conversation-light");
+    await page.setViewportSize({ width: 768, height: 900 });
+    await capture(page, engine, "tablet-conversation-light");
+    await setTheme(page, "dark");
+    await capture(page, engine, "tablet-conversation-dark");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await capture(page, engine, "mobile-conversation-dark");
+    await page.getByRole("button", { name: "Back to chats" }).click();
+    await capture(page, engine, "mobile-inbox-dark");
+    await page.setViewportSize({ width: 768, height: 900 });
+    await setTheme(page, "light");
+    await openChat(page, "Rowan Ellis");
     await page.setViewportSize({ width: 390, height: 844 });
     await captureScan(page, scans, "mobile-conversation-light");
     await page.getByRole("button", { name: "Back to chats" }).click();

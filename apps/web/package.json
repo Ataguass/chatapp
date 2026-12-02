@@ -16,6 +16,7 @@
     "test:a11y": "node test/support/run-local.mjs a11y",
     "test:compat": "node test/support/run-local.mjs compat",
     "test:history": "node test/support/run-local.mjs history",
+    "test:release": "node test/support/run-local.mjs release",
     "test": "pnpm run test:unit && node test/support/run-local.mjs"
   },
   "dependencies": {

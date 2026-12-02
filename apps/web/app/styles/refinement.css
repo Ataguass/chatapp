@@ -82,8 +82,9 @@ body {
   padding-inline: max(22px, calc((100% - 860px) / 2));
   scroll-padding-block: 12px;
 }
-.message-scroll > .message-line { margin-block: 6px; }
-.message-scroll > .message-line.is-grouped { margin-top: -2px; }
+.timeline-chunk { display: flex; flex-direction: column; contain: layout; }
+:is(.message-scroll, .timeline-chunk) > .message-line { margin-block: 6px; }
+:is(.message-scroll, .timeline-chunk) > .message-line.is-grouped { margin-top: -2px; }
 .message-line .avatar { width: 28px; height: 28px; font-size: 10px; }
 .message-bubble, .mine .message-bubble { border-radius: 15px; padding: 8px 12px 7px; }
 .theirs .message-bubble { border-end-start-radius: 5px; }

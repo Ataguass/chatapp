@@ -38,6 +38,21 @@ async function waitConnected(page) {
   await page.locator(connected).filter({ hasText: /^Connected$/ }).waitFor();
 }
 
+async function waitForRemoteVideo(page) {
+  const play = page.getByRole("button", { name: "Play call audio", exact: true });
+  if (await play.isVisible()) await play.click();
+  try {
+    await page.waitForFunction(() => document.querySelector('video[aria-label="Remote video"]')?.videoWidth > 0);
+  } catch (error) {
+    const state = await page.evaluate(() => {
+      const video = document.querySelector('video[aria-label="Remote video"]');
+      return video && { ready: video.readyState, paused: video.paused, error: video.error?.code,
+        remoteTracks: video.srcObject?.getTracks().map(track => ({ kind: track.kind, state: track.readyState, muted: track.muted })) };
+    });
+    throw new Error("Remote video did not decode. Media element state " + JSON.stringify(state), { cause: error });
+  }
+}
+
 async function waitingValue(read, accept, description) {
   const limit = performance.now() + 12_000;
   let value;
@@ -221,8 +236,7 @@ test("local browser engine compatibility against the isolated RC3 backend", { ti
           await Promise.all([page.locator(".call-panel [role=status]").filter({ hasText: /^Connected$/ }).waitFor(),
             guest.locator(".call-panel [role=status]").filter({ hasText: /^Connected$/ }).waitFor()]);
           if (kind === "video") {
-            await page.waitForFunction(() => document.querySelector('video[aria-label="Remote video"]')?.videoWidth > 0);
-            await guest.waitForFunction(() => document.querySelector('video[aria-label="Remote video"]')?.videoWidth > 0);
+            await Promise.all([waitForRemoteVideo(page), waitForRemoteVideo(guest)]);
           }
           await capture(page, engine, "active-" + kind + "-light");
           await capture(guest, engine, "mobile-active-" + kind + "-dark");

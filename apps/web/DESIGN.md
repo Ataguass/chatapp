@@ -76,6 +76,8 @@ Desktop uses a 69 px rail, a 278–338 px inbox and an 860 px preferred timeline
 
 ## Android and iOS handoff
 
+Use the [final Android design and integration specification](ANDROID-HANDOFF.md) for the native project. It maps product behavior to Android conventions and identifies web-specific infrastructure and verification limits.
+
 Translate the semantic roles and states into shared React Native theme data. Start from the OS appearance preference. Reuse the spacing grid and system fonts with Dynamic Type or font scaling. Use navigation stacks for inbox → conversation → details, plus top-level tabs for Chats, Calls and Settings. Provide at least 44 pt iOS and 48 dp Android targets, platform-accessible dialogs and visible hardware keyboard focus.
 
 Start from an opaque Midnight Green or light elevated surface. Evaluate OS-native material or blur on a few surfaces after measuring on hardware. Keep bubbles opaque. Map errors, notifications, offline status and actions to platform announcements. Test screen-reader traversal, large text, safe areas, keyboard resize and reduced motion on each platform.

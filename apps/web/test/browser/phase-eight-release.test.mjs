@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { test } from "node:test";
+import { account, native, registerNative, web } from "../support/accounts.mjs";
+import { capture, launchEngine, signIn } from "../support/playwright.mjs";
+
+test("web registration, profile, password change, device revoke and recovery code reset on RC3", { timeout: 95_000 }, async t => {
+  const browser = await launchEngine("chromium");
+  t.after(() => browser.close());
+  const options = { ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"), colorScheme: "light", reducedMotion: "reduce",
+    viewport: { width: 1280, height: 900 } };
+  const context = await browser.newContext(options);
+  const page = await context.newPage();
+  const accountLogin = account();
+  const changedLogin = { ...accountLogin, password: "Rotated-" + randomUUID() };
+  const recoveredLogin = { ...accountLogin, password: "Recovered-" + randomUUID() };
+  const settings = () => page.getByRole("button", { name: "Open profile settings" }).click();
+  async function logout() {
+    await settings();
+    await page.getByRole("button", { name: "Devices", exact: true }).click();
+    await page.getByRole("button", { name: "Sign out", exact: true }).click();
+    await page.locator(".auth-form").waitFor();
+  }
+
+  await page.goto(web);
+  await page.getByRole("button", { name: "Create an account", exact: true }).click();
+  const registration = page.locator(".auth-form");
+  await registration.getByLabel("Display name", { exact: true }).fill("Sofia Patel");
+  await registration.getByLabel("Username", { exact: true }).fill(accountLogin.username);
+  await registration.getByLabel("Password", { exact: true }).fill(accountLogin.password);
+  await registration.getByRole("button", { name: "Create account" }).click();
+  await page.locator(".messenger").waitFor();
+
+  await settings();
+  await page.getByLabel("Display name", { exact: true }).fill("Sofia Iyer");
+  await page.getByLabel("Bio", { exact: true }).fill("Weekend hiking and photography.");
+  await page.getByRole("button", { name: "Save profile" }).click();
+  await page.getByText("Profile saved.", { exact: true }).waitFor();
+  await capture(page, "phase8", "desktop-profile-light");
+  await page.getByRole("button", { name: "Privacy", exact: true }).click();
+  await page.getByRole("button", { name: "Change password", exact: true }).click();
+  await page.getByLabel("Current password", { exact: true }).fill(accountLogin.password);
+  await page.getByLabel("New password", { exact: true }).fill(changedLogin.password);
+  await page.getByLabel("Confirm new password", { exact: true }).fill(changedLogin.password);
+  await page.getByRole("button", { name: "Save new password" }).click();
+  await page.locator(".auth-form").waitFor();
+  await signIn(page, changedLogin);
+
+  const secondContext = await browser.newContext(options);
+  const second = await secondContext.newPage();
+  await second.goto(web);
+  await signIn(second, changedLogin);
+  await settings();
+  await page.getByRole("button", { name: "Devices", exact: true }).click();
+  await page.getByRole("button", { name: "Sign out device", exact: true }).first().click();
+  const confirmation = page.getByRole("dialog", { name: "Sign out this device?" });
+  await confirmation.getByRole("button", { name: "Sign out device", exact: true }).click();
+  await page.getByText("Device signed out.", { exact: true }).waitFor();
+  await second.reload();
+  await second.locator(".auth-form").waitFor();
+  await secondContext.close();
+
+  await page.getByRole("button", { name: "Privacy", exact: true }).click();
+  await page.getByRole("button", { name: "Generate recovery codes", exact: true }).click();
+  await page.getByLabel("Current password", { exact: true }).fill(changedLogin.password);
+  await page.getByRole("button", { name: "Replace recovery codes", exact: true }).click();
+  const firstCode = await page.getByRole("list", { name: "Recovery codes" }).locator("code").first().textContent();
+  assert.ok(firstCode?.trim(), "RC3 issued a disposable recovery code");
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await logout();
+  await page.getByRole("button", { name: "Forgot password?" }).click();
+  const recovery = page.getByRole("dialog", { name: "Reset password" });
+  await recovery.getByLabel("Username", { exact: true }).fill(accountLogin.username);
+  await recovery.getByLabel("Recovery code", { exact: true }).fill(firstCode);
+  await recovery.getByLabel("New password", { exact: true }).fill(recoveredLogin.password);
+  await recovery.getByLabel("Confirm new password", { exact: true }).fill(recoveredLogin.password);
+  await recovery.getByRole("button", { name: "Reset password", exact: true }).click();
+  await page.getByText(/Password reset\. Sign in/).waitFor();
+  await signIn(page, recoveredLogin);
+  await settings();
+  assert.equal(await page.getByLabel("Display name", { exact: true }).inputValue(), "Sofia Iyer");
+  assert.equal(await page.getByRole("textbox", { name: "Bio", exact: true }).inputValue(), "Weekend hiking and photography.");
+  await logout();
+});
+
+test("author deletes a displayed story and a fresh RC3 read rejects the old record", { timeout: 35_000 }, async t => {
+  const login = account();
+  const owner = await registerNative({ ...login, displayName: "Maya Chen" });
+  const title = "The ridge is clear this morning.";
+  const created = await native("stories", "POST", { clientId: randomUUID(), text: title }, owner.accessToken);
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  const browser = await launchEngine("chromium");
+  t.after(() => browser.close());
+  const context = await browser.newContext({ ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"),
+    colorScheme: "dark", reducedMotion: "reduce", viewport: { width: 390, height: 844 } });
+  const page = await context.newPage();
+  await page.goto(web);
+  await signIn(page, login);
+  await page.getByRole("button", { name: "Stories", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Stories" });
+  await dialog.locator(".story-row").filter({ hasText: title }).click();
+  await dialog.locator(".story-text").filter({ hasText: title }).waitFor();
+  await capture(page, "phase8", "mobile-story-dark");
+  await dialog.getByRole("button", { name: "Delete story", exact: true }).click();
+  await dialog.getByRole("button", { name: "Remove story", exact: true }).click();
+  await dialog.getByText("No active stories").waitFor();
+  assert.equal((await native("stories/" + id, "GET", undefined, owner.accessToken)).status, 404);
+});
+
+test("direct message actions and voluntary group leave work through the web workspace", { timeout: 85_000 }, async t => {
+  const ownerLogin = account(), peerLogin = account();
+  const owner = await registerNative({ ...ownerLogin, displayName: "Maya Chen" });
+  const peer = await registerNative({ ...peerLogin, displayName: "Rowan Ellis" });
+  const browser = await launchEngine("chromium");
+  t.after(() => browser.close());
+  const options = { ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"), viewport: { width: 1280, height: 900 } };
+  const context = await browser.newContext(options);
+  const page = await context.newPage();
+  await page.goto(web);
+  await signIn(page, ownerLogin);
+  await page.getByRole("button", { name: "Start a new chat" }).click();
+  const people = page.getByRole("dialog", { name: "Find a person" });
+  await people.getByRole("textbox", { name: "Search by username" }).fill(peerLogin.username);
+  await people.getByRole("button", { name: /Rowan Ellis/ }).click();
+  await page.locator(".chat-heading h2").filter({ hasText: "Rowan Ellis" }).waitFor();
+  const conversationId = new URL(page.url()).hash.replace("#chat/", "");
+  assert.match(conversationId, /^[a-f0-9-]{36}$/);
+  const original = "Meet at the trail entrance.";
+  const seeded = await native("conversations/" + conversationId + "/messages", "POST",
+    { clientMessageId: randomUUID(), content: original }, peer.accessToken);
+  assert.equal(seeded.status, 201);
+  const row = page.locator(".message-line").filter({ has: page.getByText(original, { exact: true }) });
+  await row.getByRole("button", { name: /Message actions/ }).click();
+  let actions = page.getByRole("dialog", { name: "Message actions" });
+  await actions.getByRole("button", { name: "Thumbs up", exact: true }).click();
+  await actions.getByRole("button", { name: "Reply", exact: true }).click();
+  await page.locator(".composer-reply").getByText(original, { exact: true }).waitFor();
+  const reply = "I’ll bring the signed route map.";
+  const composer = page.locator(".composer textarea");
+  await composer.fill(reply);
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  const replyRow = page.locator(".message-line:not(.pending-line)").filter({ has: page.getByText(reply, { exact: true }) });
+  await replyRow.locator("blockquote").getByText(original, { exact: true }).waitFor();
+  const initial = await native("conversations/" + conversationId + "/messages", "GET", undefined, owner.accessToken);
+  assert.equal(initial.status, 200);
+  const records = (await initial.json()).messages;
+  assert.ok(records.find(message => message.content === original)?.reactions.some(reaction => reaction.count === 1));
+  const sent = records.find(message => message.content === reply);
+  assert.equal(sent.replyTo.id, records.find(message => message.content === original)?.id);
+  await replyRow.getByRole("button", { name: /Message actions/ }).click();
+  actions = page.getByRole("dialog", { name: "Message actions" });
+  await actions.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("dialog", { name: "Delete message?" }).getByRole("button", { name: "Delete for everyone", exact: true }).click();
+  await page.locator(".message-line.mine").getByText("Message deleted", { exact: true }).waitFor();
+
+  await page.getByRole("button", { name: "New group", exact: true }).click();
+  const createGroup = page.getByRole("dialog", { name: "Create a group" });
+  await createGroup.getByLabel("Group name", { exact: true }).fill("Weekend route planning");
+  await createGroup.getByRole("textbox", { name: "Search by username" }).fill(peerLogin.username);
+  await createGroup.getByRole("button", { name: /Rowan Ellis/ }).click();
+  await createGroup.getByRole("button", { name: "Create group" }).click();
+  await page.locator(".chat-heading h2").filter({ hasText: "Weekend route planning" }).waitFor();
+  const groupId = new URL(page.url()).hash.replace("#chat/", "");
+  assert.match(groupId, /^[a-f0-9-]{36}$/);
+  const guest = await (await browser.newContext(options)).newPage();
+  await guest.goto(web + "/#chat/" + groupId);
+  await signIn(guest, peerLogin);
+  await guest.locator(".chat-heading h2").filter({ hasText: "Weekend route planning" }).waitFor();
+  await guest.getByRole("button", { name: "Conversation details" }).click();
+  const details = guest.getByRole("dialog", { name: "Group details" });
+  await details.getByRole("button", { name: "Leave group", exact: true }).click();
+  await details.getByRole("group", { name: "Leave this group?" }).getByRole("button", { name: "Confirm", exact: true }).click();
+  await guest.locator(".conversation-title").filter({ hasText: "Weekend route planning" }).waitFor({ state: "hidden" });
+  const history = await native("conversations/" + groupId + "/messages", "GET", undefined, peer.accessToken);
+  assert.ok([403, 404].includes(history.status));
+});

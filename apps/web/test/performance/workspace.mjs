@@ -10,6 +10,7 @@ import { openChromium } from "../support/chromium.mjs";
 
 const [app = process.cwd(), output = "workspace-benchmark.json", requestedRuns = "6"] = process.argv.slice(2);
 const runs = Number(requestedRuns);
+const profilePrepend = process.env.WEB_PROFILE_PREPEND === "1";
 assert.ok(Number.isInteger(runs) && runs > 0 && runs <= 30);
 const root = resolve(app, "../..");
 const { Server } = createRequire(resolve(root, "server/package.json"))("socket.io");
@@ -244,12 +245,31 @@ try {
     const initial = await evaluate("({...workspaceBench.timings, jsBytes:performance.getEntriesByType('resource').filter(e=>new URL(e.name).pathname.endsWith('.js')).reduce((n,e)=>n+e.encodedBodySize,0)})");
     const views = {};
     for (const count of historyCounts) {
-      const pages = await evaluate("workspaceBench.older(" + count + "," + (count === 100) + ")");
+      let prepend;
+      let pages;
+      if (profilePrepend && count === 5000) {
+        pages = await evaluate("workspaceBench.older(4950,false)");
+        const metrics = async () => Object.fromEntries((await send("Performance.getMetrics")).metrics.map(({ name, value }) => [name, value]));
+        const before = await metrics();
+        if (run === 0) {
+          await send("Profiler.enable");
+          await send("Profiler.start");
+        }
+        pages.push(...await evaluate("workspaceBench.older(5000,false)"));
+        if (run === 0) {
+          const { profile } = await send("Profiler.stop");
+          await writeFile(output + ".cpuprofile", JSON.stringify(profile));
+        }
+        const after = await metrics();
+        prepend = Object.fromEntries(["ScriptDuration", "LayoutDuration", "RecalcStyleDuration", "TaskDuration"]
+          .map(name => [name, Math.round((after[name] - before[name]) * 1000)]));
+      } else pages = await evaluate("workspaceBench.older(" + count + "," + (count === 100) + ")");
       if (count === 100) assert.ok(pages[0].drift < 2, "Prepending history kept the original row within two pixels");
       const scroll = await evaluate("workspaceBench.scroll()");
       const metrics = Object.fromEntries((await send("Performance.getMetrics")).metrics.map(metric => [metric.name, metric.value]));
       views[count] = {
         pages, frameMs: stats(scroll), jsHeapMiB: metrics.JSHeapUsedSize / 1024 ** 2, nodes: metrics.Nodes,
+        ...(prepend ? { prepend } : {}),
       };
     }
     const actions = await evaluate('(' + (async function () {
@@ -257,7 +277,7 @@ try {
       const event = type => fetch("/__benchmark-event?type=" + type).then(response => {
         if (!response.ok) throw new Error("Could not deliver fixture event " + type);
       });
-      const latest = () => b.messages().querySelector(".message-line:last-of-type");
+      const latest = () => [...b.messages().querySelectorAll(".message-line:not(.pending-line)")].at(-1);
       const typing = await b.change(() => event("typing"), () => document.querySelector(".chat-heading .is-typing"));
       const reaction = await b.change(() => event("reaction"), () => latest()?.querySelector(".message-reactions"));
       const receipt = await b.change(() => event("receipt"), () => latest()?.querySelector('[aria-label="Read"]'));

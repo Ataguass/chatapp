@@ -200,8 +200,19 @@ async function profile() {
         await Promise.all([a.phase("active"), b.phase("active")]);
       } catch (error) {
         if (forceRelay) {
-          console.error("Relay ICE diagnostic", await Promise.all([a, b].map(browser => browser.evaluate(
-            "({errors:videoAudit.iceErrors, peers:videoAudit.peers.map(peer=>({state:peer.iceConnectionState,gathering:peer.iceGatheringState,localRelay:(peer.localDescription?.sdp.match(/ typ relay/g) ?? []).length,remoteRelay:(peer.remoteDescription?.sdp.match(/ typ relay/g) ?? []).length}))})"))));
+          const peers = await Promise.all([a, b].map(browser => browser.evaluate(`(async () => ({
+            errors: videoAudit.iceErrors,
+            peers: await Promise.all(videoAudit.peers.map(async peer => {
+              const stats = [...(await peer.getStats()).values()];
+              const candidates = direction => stats.filter(row => row.type === direction + "-candidate" &&
+                row.candidateType === "relay").map(({ protocol, relayProtocol }) => ({ protocol, relayProtocol }));
+              const pairs = stats.filter(row => row.type === "candidate-pair").map(
+                ({ state, requestsSent, responsesReceived }) => ({ state, requestsSent, responsesReceived }));
+              return { ice: peer.iceConnectionState, gathering: peer.iceGatheringState,
+                localRelay: candidates("local"), remoteRelay: candidates("remote"), pairs };
+            })),
+          }))()`)));
+          console.error("Relay ICE diagnostic " + JSON.stringify(peers));
         }
         throw error;
       }

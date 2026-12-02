@@ -154,14 +154,17 @@ test("durable drafts and sends recover across actual browser processes and accou
   });
 
   await t.test("two tabs recover an uncertain response with one committed message and ordered successors", async () => {
+    const before = await control({ messageWriteUnavailable: true });
     await tab.enter(composer, "Bring some spare batteries");
     await tab.click(".send-button");
     await tab.text("Queued");
-    const before = await control({ messageWriteUnavailable: true });
     await tab.send("Runtime.evaluate", { expression: `window.otherChatTab = window.open(location.href, "phase-four", "popup"); Boolean(window.otherChatTab)`, userGesture: true });
     await tab.waitFor("!!window.otherChatTab?.document?.querySelector('.composer')");
     await tab.evaluate(`Object.defineProperty(window.otherChatTab.navigator, 'onLine', { configurable:true, value:false });
       window.otherChatTab.dispatchEvent(new window.otherChatTab.Event('offline'));`);
+    // Let any replay already holding the shared lock finish under the failure fixture.
+    await tab.evaluate(`navigator.locks.request(${JSON.stringify("chatapp-outbox:" + owner.user.id)}, () => true)`);
+    await tab.waitFor("[...document.querySelectorAll('button')].some(button => button.title === 'Retry send' && !button.disabled)");
     await control({ messageWriteUnavailable: false, loseMessageResponse: true });
     // The first write commits without a response. RC3 must recognize the same ID on retry.
     await tab.button("Retry send");

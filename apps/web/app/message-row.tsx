@@ -4,6 +4,7 @@ import { Fragment, memo, useMemo } from "react";
 import type { ConversationReadCursorView, ConversationSummary, DeliveryCursor, PublicMessage } from "@messaging/contracts";
 import { createReceiptLabeler } from "../lib/conversation-signals";
 import { formatMediaSize, privateMediaUrl } from "../lib/media";
+import { partitionTimeline, type TimelineChunk } from "../lib/timeline-chunks";
 import { Avatar, Icon } from "./ui";
 
 const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -13,7 +14,7 @@ export function timeLabel(value: string) {
   return timeFormatter.format(new Date(value));
 }
 
-export const TimelineMessages = memo(function TimelineMessages({ messages, conversation, userId, checkedIds, selecting, working, reads, deliveries, onToggle, onActions, onOpenMedia }: {
+type TimelineProps = {
   messages: PublicMessage[];
   conversation: ConversationSummary;
   userId: string;
@@ -25,7 +26,10 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
   onToggle: (id: string) => void;
   onActions: (message: PublicMessage) => void;
   onOpenMedia: (id: string) => void;
-}) {
+};
+
+export const TimelineMessages = memo(function TimelineMessages({ messages, conversation, userId, checkedIds,
+  selecting, working, reads, deliveries, onToggle, onActions, onOpenMedia }: TimelineProps) {
   const participants = useMemo(() => new Map(conversation.participants.map(person => [person.id, person.displayName])),
     [conversation.participants]);
   const peers = useMemo(() => [...participants.keys()].filter(id => id !== userId), [participants, userId]);
@@ -33,37 +37,57 @@ export const TimelineMessages = memo(function TimelineMessages({ messages, conve
   const receipt = useMemo(() => createReceiptLabeler(positions, reads, deliveries, peers, conversation.type === "group"),
     [positions, reads, deliveries, peers, conversation.type]);
   const checked = useMemo(() => new Set(checkedIds), [checkedIds]);
-  const grouping = useMemo(() => groupMessages(messages), [messages]);
-  return messages.map((message, index) => {
-    const { date, grouped } = grouping[index];
+  const chunks = useMemo(() => partitionTimeline(messages), [messages]);
+  return chunks.map(chunk => <TimelineChunkRows key={chunk.key} chunk={chunk} participants={participants}
+    userId={userId} group={conversation.type === "group"} receipt={receipt} checked={checked} selecting={selecting}
+    working={working} onToggle={onToggle} onActions={onActions} onOpenMedia={onOpenMedia} />);
+});
+
+type ChunkProps = Pick<TimelineProps, "userId" | "selecting" | "working" | "onToggle" | "onActions" | "onOpenMedia"> & {
+  chunk: TimelineChunk;
+  participants: ReadonlyMap<string, string>;
+  receipt: (message: PublicMessage) => string;
+  checked: ReadonlySet<string>;
+  group: boolean;
+};
+
+function sameChunk(left: ChunkProps, right: ChunkProps) {
+  if (left.participants !== right.participants || left.userId !== right.userId || left.group !== right.group ||
+    left.selecting !== right.selecting || left.working !== right.working || left.onToggle !== right.onToggle ||
+    left.onActions !== right.onActions || left.onOpenMedia !== right.onOpenMedia) return false;
+  const before = left.chunk.previous;
+  const after = right.chunk.previous;
+  if (before?.createdAt !== after?.createdAt || before?.senderId !== after?.senderId) return false;
+  const rows = left.chunk.messages;
+  if (rows.length !== right.chunk.messages.length) return false;
+  return rows.every((message, index) => message === right.chunk.messages[index] &&
+    (left.checked === right.checked || left.checked.has(message.id) === right.checked.has(message.id)) &&
+    (left.receipt === right.receipt || message.senderId !== left.userId || left.receipt(message) === right.receipt(message)));
+}
+
+const TimelineChunkRows = memo(function TimelineChunkRows({ chunk, participants, userId, group,
+  receipt, checked, selecting, working, onToggle, onActions, onOpenMedia }: ChunkProps) {
+  let previous = chunk.previous;
+  let previousDate = previous ? new Date(previous.createdAt) : undefined;
+  return <div className="timeline-chunk">{chunk.messages.map(message => {
+    const current = new Date(message.createdAt);
+    const newDay = !previousDate || current.getFullYear() !== previousDate.getFullYear() ||
+      current.getMonth() !== previousDate.getMonth() || current.getDate() !== previousDate.getDate();
+    const grouped = !newDay && previous?.senderId === message.senderId &&
+      Math.abs(current.getTime() - previousDate!.getTime()) < 5 * 60_000;
+    previous = message;
+    previousDate = current;
     const replySender = message.replyTo?.senderId;
     return <Fragment key={message.id}>
-      {date && <div className="chat-date"><span>{date}</span></div>}
+      {newDay && <div className="chat-date"><span>{dateFormatter.format(current)}</span></div>}
       <MessageRow message={message} mine={message.senderId === userId} author={participants.get(message.senderId) ?? "Deleted account"}
         receipt={message.senderId === userId ? receipt(message) : "Sent"}
-        group={conversation.type === "group"} grouped={grouped} selecting={selecting} checked={checked.has(message.id)}
+        group={group} grouped={grouped} selecting={selecting} checked={checked.has(message.id)}
         working={working} replyAuthor={replySender === userId ? "You" : participants.get(replySender ?? "") ?? "Message"}
         onToggle={onToggle} onActions={onActions} onOpenMedia={onOpenMedia} />
     </Fragment>;
-  });
-});
-
-function groupMessages(messages: PublicMessage[]) {
-  let previousDay: number | undefined;
-  let previousTime = 0;
-  let previousSender: string | undefined;
-  return messages.map(message => {
-    const date = new Date(message.createdAt);
-    const day = (date.getFullYear() * 12 + date.getMonth()) * 32 + date.getDate();
-    const time = date.getTime();
-    const newDay = day !== previousDay;
-    const grouped = !newDay && previousSender === message.senderId && Math.abs(time - previousTime) < 5 * 60_000;
-    previousDay = day;
-    previousTime = time;
-    previousSender = message.senderId;
-    return { date: newDay ? dateFormatter.format(date) : null, grouped };
-  });
-}
+  })}</div>;
+}, sameChunk);
 
 const MessageRow = memo(function MessageRow({ message, mine, author, group, grouped, selecting, checked, working, replyAuthor, receipt, onToggle, onActions, onOpenMedia }: {
   message: PublicMessage;
