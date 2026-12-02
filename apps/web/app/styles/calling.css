@@ -13,7 +13,7 @@
 .call-identity time { margin-inline-start: auto; align-self: start; font-variant-numeric: tabular-nums; }
 .call-heading [role="status"] { color: var(--accent-text, var(--ink)); font-weight: 600; }
 .call-panel audio { display: none; }
-.call-stage { isolation: isolate; min-height: 0; border-radius: 14px; background: #051f20; }
+.call-stage { isolation: isolate; min-height: 0; border-radius: 14px; background: var(--media-stage); }
 .call-stage[hidden] { display: none; }
 .call-panel .call-stage > video { aspect-ratio: 16 / 10; max-height: min(340px, 45dvh); }
 .call-panel .call-stage > .call-self {
@@ -21,14 +21,14 @@
   inset: auto 10px 10px auto;
   width: clamp(76px, 28%, 134px);
   aspect-ratio: 4 / 3;
-  border: 1px solid #8eb69b;
+  border: 1px solid #a1a8ae;
   border-radius: 9px;
   object-fit: cover;
   transform: scaleX(-1);
 }
 .call-stage:fullscreen { display: grid; place-items: center; border-radius: 0; }
 .call-panel .call-stage:fullscreen > video { max-height: 100dvh; }
-.call-stage-wait { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: #daf1de; }
+.call-stage-wait { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--stage-ink); }
 .call-controls { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 8px; }
 .call-controls button { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; }
 .call-controls button[aria-pressed="true"] { border-color: var(--accent); font-weight: 650; }

@@ -18,7 +18,7 @@
 .nav-badge { position: absolute; inset: 1px 2px auto auto; min-width: 17px; padding-inline: 3px; border-radius: 9px; color: var(--on-primary); background: var(--primary); font-size: 10px; line-height: 17px; }
 .chat-sidebar { position: relative; isolation: isolate; }
 .sidebar-top { min-height: 61px; gap: 8px; padding-inline: 15px 11px; }
-.inbox-heading h1 { font-weight: 650; letter-spacing: -.035em; }
+.inbox-heading h1 { font-weight: 600; letter-spacing: -.035em; }
 .chat-creation { display: flex; align-items: center; gap: 2px; }
 .chat-creation .new-chat-button { border-radius: 8px; }
 .chat-creation .context-actions { z-index: 4; }

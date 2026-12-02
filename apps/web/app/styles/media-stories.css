@@ -8,7 +8,7 @@ button.attachment-card { width: 100%; border: 0; background: transparent; text-a
 .composer-attachment { padding: 4px 7px; border-radius: 12px; background: var(--selected); gap: var(--space-2); }
 .upload-progress { display: grid; gap: 3px; font-size: 12px; }
 .upload-progress progress { width: 100%; min-width: 76px; height: 7px; accent-color: var(--primary); }
-.mine .upload-progress progress { accent-color: var(--mint-white); }
+.mine .upload-progress progress { accent-color: var(--on-outgoing); }
 .shared-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .shared-gallery .shared-attachment { padding: 6px; }
 .shared-tile {
@@ -80,7 +80,7 @@ button.attachment-card { width: 100%; border: 0; background: transparent; text-a
 .story-stage .story-text { margin: 0; padding: 12px 16px; }
 .story-stage-text {
   display: grid; align-content: center; justify-items: center; padding: clamp(15px, 5vw, 56px);
-  background: radial-gradient(ellipse at 20% 0%, var(--pine-green), transparent 77%), var(--midnight-green);
+  background: var(--media-stage);
 }
 .story-stage-text .story-text { max-width: 34ch; font-size: clamp(20px, 4.5vw, 31px); text-align: center; }
 .story-composer-preview { display: grid; gap: 5px; overflow: hidden; border: 1px solid var(--surface-stroke); border-radius: 12px; background: var(--elevated); }

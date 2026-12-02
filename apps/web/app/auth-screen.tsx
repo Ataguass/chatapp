@@ -108,15 +108,13 @@ export function AuthScreen({ onAuthenticated, notice }: { onAuthenticated: (user
   }
 
   return <main className="auth-screen">
-    <section className="auth-story">
-      <div className="brand brand-light"><span className="brand-mark"><Icon name="message" size={19} /></span><span>chatapp</span></div>
-      <div className="story-copy"><p className="auth-title">Private messaging</p><p>Chats, stories, and calls with the people you choose.</p></div>
-      <div className="story-orbit orbit-one" aria-hidden="true" /><div className="story-orbit orbit-two" aria-hidden="true" />
-    </section>
     <section className="auth-panel">
       <div className="auth-form-wrap">
-        <div className="auth-appearance"><ThemePicker /></div>
-        <div className="auth-heading"><span className="mobile-auth-brand">Chatapp</span>
+        <div className="auth-bar">
+          <div className="brand"><span className="brand-mark"><Icon name="message" size={19} /></span><span>Chatapp</span></div>
+          <ThemePicker />
+        </div>
+        <div className="auth-heading">
           <h1>{googleSignup ? "Choose your username" : mode === "login" ? "Sign in to Chatapp" : "Create your account"}</h1>
           {googleSignup ? <p>Use 3–32 letters, numbers, or underscores.</p>
             : mode === "register" && <p>Choose a username your friends can find.</p>}
