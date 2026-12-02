@@ -27,7 +27,7 @@ import { useChatQueue } from "../lib/use-chat-queue";
 import { applyReaction, comparePosition } from "../lib/conversation-signals";
 import { useConversationSignals } from "../lib/use-conversation-signals";
 import { syncTimeline } from "../lib/timeline-sync";
-import { formatMediaSize, mediaSelectionError } from "../lib/media";
+import { formatMediaSize, mediaSelectionError, privateMediaUrl } from "../lib/media";
 import { UploadProgress, useFilePreview } from "./media-asset";
 
 const noMessages: PublicMessage[] = [];
@@ -705,11 +705,14 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     return messages.filter(message => ids.has(message.id) && !message.deletedAt);
   }, [messages, selectedMessages]);
 
-  async function copySelected() {
-    const text = pickedMessages.map(message => message.content).filter(Boolean).join("\n");
+  async function copyText(text: string, success: string) {
     if (!text) return;
-    try { await navigator.clipboard.writeText(text); setNotice("Selected text copied."); }
+    try { await navigator.clipboard.writeText(text); setNotice(success); }
     catch { setNotice("Couldn't copy text. Check your browser permissions."); }
+  }
+
+  function copySelected() {
+    return copyText(pickedMessages.map(message => message.content).filter(Boolean).join("\n"), "Selected text copied.");
   }
 
   async function deleteMessages(scope: "mine" | "everyone") {
@@ -813,6 +816,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const pendingMessages = Object.values(outbox).filter(entry => entry.conversationId === selectedId)
     .sort((a, b) => a.at - b.at);
   const actionMessage = messages.find(message => message.id === messageAction?.id);
+  const actionDownload = actionMessage?.attachment && !actionMessage.deletedAt
+    ? privateMediaUrl(actionMessage.attachment.downloadPath) : null;
   const typingMembers = selected?.participants.filter(person => signals.typing.includes(person.id)) ?? [];
   const draftQueued = !!draftRecord && pendingMessages.some(entry => entry.draftVersion === draftRecord.version);
   const attachmentDraft = selectedId ? chosenFiles[selectedId] : undefined;
@@ -954,6 +959,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             <div className="message-stack"><div className="message-bubble">
               <p>{entry.fileName ?? entry.content}</p>
               <span className={`message-time${failed ? " failed" : ""}`} role="status">
+                <Icon name={failed ? "alert" : "history"} size={14} />
                 {missing ? "Attachment unavailable in this tab" : entry.blocked ? "Conversation unavailable" :
                   entry.error === "upload_cancelled" ? "Upload cancelled" :
                   entry.status === "failed" ? entry.fileName ? "Attachment send failed" : "Send failed" :
@@ -1020,7 +1026,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             <textarea ref={composerRef} value={editTarget ? editDraft : draft} onChange={event => {
               if (editTarget) setEditDraft(event.target.value);
               else { queue.writeDraft(selected.id, event.target.value); signals.sendTyping(event.target.value); }
-            }} onBlur={signals.stopTyping} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" maxLength={4000} rows={1} />
+            }} onBlur={signals.stopTyping} onKeyDown={handleComposerKey} placeholder="Write a message…" aria-label="Write a message" aria-keyshortcuts="Enter Shift+Enter" maxLength={4000} rows={1} />
             <ContextActions label="Add emoji" icon="smile" className="composer-emoji">{close => commonReactions.map(([emoji, label]) =>
               <button type="button" aria-label={`Insert ${label.toLowerCase()} emoji`} key={emoji} onClick={() => {
                 const field = composerRef.current;
@@ -1038,8 +1044,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             <button className="send-button" type="submit" aria-label={editTarget ? "Save edit" : attachmentDraft ? "Send attachment" : "Send message"} title={editTarget ? "Save edit" : attachmentDraft ? "Send attachment" : "Send message"}
               disabled={(editTarget ? !editDraft.trim() : !attachmentDraft && (!draft.trim() || draftQueued)) || working || preparingFile === selected.id}><Icon name={editTarget ? "check" : "send"} size={18} /></button>
           </div>
-          {draftQueued && !editTarget && !attachmentDraft ? <span className="composer-queued" role="status">This draft is in the outbox.</span>
-            : <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>}
+          {draftQueued && !editTarget && !attachmentDraft && <span className="composer-queued" role="status">This draft is in the outbox.</span>}
         </form>}
       </> : <div className="welcome-panel">
         <div className="welcome-art"><span className="welcome-center"><Icon name="message" size={32} /></span></div>
@@ -1082,6 +1087,16 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       <div className="action-stack">
         {!closedChat && <button className="quiet-button" type="button" onClick={() => chooseReply(messageAction)}><Icon name="reply" size={17} /> Reply</button>}
         <button className="quiet-button" type="button" onClick={() => openForward([messageAction])}><Icon name="forward" size={17} /> Forward</button>
+        {actionMessage?.content && !actionMessage.deletedAt && <button className="quiet-button" type="button" onClick={() => {
+          setMessageAction(null); void copyText(actionMessage.content ?? "", "Message copied.");
+        }}><Icon name="copy" size={17} /> Copy</button>}
+        {actionDownload && <a className="quiet-button message-download" href={actionDownload} target="_blank" rel="noreferrer" download>
+          <Icon name="download" size={17} /> Download
+        </a>}
+        {actionMessage && !actionMessage.deletedAt && <button className="quiet-button" type="button" onClick={() => {
+          setSelecting(true); setSelectedMessages([actionMessage.id]); setMessageAction(null);
+          requestAnimationFrame(() => scrollRef.current?.focus({ preventScroll: true }));
+        }}><Icon name="select" size={17} /> Select</button>}
         {messageAction.senderId === user.id && !!messageAction.content && <button className="quiet-button" type="button" onClick={() => {
           setEditDraft(messageAction.content); setEditTarget(messageAction); setActionError(""); setMessageAction(null); setReplyTarget(null);
           requestAnimationFrame(() => composerRef.current?.focus());

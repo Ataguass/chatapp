@@ -107,14 +107,23 @@ const MessageRow = memo(function MessageRow({ message, mine, author, group, grou
   const attachment = !message.deletedAt ? message.attachment : null;
   const download = attachment ? privateMediaUrl(attachment.downloadPath) : null;
   const time = timeLabel(message.createdAt);
-  return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}${grouped ? " is-grouped" : ""}`}>
+  const inlineTime = !attachment && !message.deletedAt && !message.replyTo && !message.forwarded &&
+    !message.reactions?.length && !!message.content && message.content.length <= 96 && !message.content.includes("\n");
+  return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}${grouped ? " is-grouped" : ""}`}
+    onContextMenu={event => {
+      if (selecting || working || message.deletedAt || window.getSelection()?.toString() ||
+        event.target instanceof Element && event.target.closest("a")) return;
+      event.preventDefault();
+      event.currentTarget.querySelector<HTMLButtonElement>(".message-menu")?.focus();
+      onActions(message);
+    }}>
     {selecting && !message.deletedAt && <label className="message-checkbox"><input type="checkbox" checked={checked} onChange={() => onToggle(message.id)} aria-label={`Select message at ${time}`} /></label>}
     {!selecting && !message.deletedAt && <button className="icon-button message-menu" type="button" title="Message actions"
-      aria-label={`Message actions at ${time}`} disabled={working} onClick={() => onActions(message)}><Icon name="more" size={17} /></button>}
-    {!mine && <span className="message-avatar" aria-hidden={grouped || undefined}><Avatar name={author} size="sm" /></span>}
+      aria-label={`Message actions at ${time}`} aria-haspopup="dialog" disabled={working} onClick={() => onActions(message)}><Icon name="more" size={17} /></button>}
+    {!mine && group && <span className="message-avatar" aria-hidden={grouped || undefined}><Avatar name={author} size="sm" /></span>}
     <div className="message-stack">
       {!mine && group && !grouped && <span className="message-author">{author}</span>}
-      <div className="message-bubble">
+      <div className={`message-bubble${inlineTime ? " with-inline-time" : ""}`}>
         {!message.deletedAt && message.forwarded && <span className="forwarded-label"><Icon name="forward" size={13} /> Forwarded</span>}
         {!message.deletedAt && message.replyTo && <blockquote className="message-reply">
           <strong>{replyAuthor}</strong><span>{message.replyTo.deletedAt ? "Message deleted" : message.replyTo.content || "Attachment"}</span>
@@ -134,8 +143,20 @@ const MessageRow = memo(function MessageRow({ message, mine, author, group, grou
         {!message.deletedAt && message.reactions?.length > 0 && <ul className="message-reactions" aria-label="Reactions">
           {message.reactions.map(({ emoji, count, reactedByMe }) => <li key={emoji} aria-label={`${emoji}, ${count}${reactedByMe ? ", including you" : ""}`}>{emoji} {count}</li>)}
         </ul>}
-        <span className="message-time">{message.editedAt && !message.deletedAt && <span>Edited</span>}<time dateTime={message.createdAt}>{time}</time>{mine && <span className="message-check" role="img" title={receipt} aria-label={receipt}>{receipt === "Sent" ? "✓" : receipt}</span>}</span>
+        <span className="message-time">{message.editedAt && !message.deletedAt && <span>Edited</span>}<time dateTime={message.createdAt}>{time}</time>{mine && <ReceiptMark label={receipt} />}</span>
       </div>
     </div>
   </article>;
 });
+
+function ReceiptMark({ label }: { label: string }) {
+  const read = label.startsWith("Read");
+  const double = read || label.startsWith("Delivered");
+  return <span className={`message-check${read ? " is-read" : ""}`} role="img" title={label} aria-label={label}>
+    <svg aria-hidden="true" viewBox="0 0 20 14" width="17" height="13" fill="none" stroke="currentColor" strokeWidth="1.7"
+      strokeLinecap="round" strokeLinejoin="round">
+      <path d={double ? "m1.5 7 3 3 6-6m-2 3 3 3 6-6" : "m4.5 7 3 3 6-6"} />
+      {read && <circle cx="17" cy="11" r="1.3" fill="currentColor" stroke="none" />}
+    </svg>
+  </span>;
+}

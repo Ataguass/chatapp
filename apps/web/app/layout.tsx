@@ -7,6 +7,7 @@ import "./styles/refinement.css";
 import "./styles/media-stories.css";
 import "./styles/calling.css";
 import "./styles/shell.css";
+import "./styles/conversation.css";
 
 export const metadata: Metadata = {
   title: "Chatapp — Private messages, made simple",

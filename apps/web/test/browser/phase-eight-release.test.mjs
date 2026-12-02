@@ -131,17 +131,24 @@ test("direct message actions and voluntary group leave work through the web work
     { clientMessageId: randomUUID(), content: original }, peer.accessToken);
   assert.equal(seeded.status, 201);
   const row = page.locator(".message-line").filter({ has: page.getByText(original, { exact: true }) });
-  await row.getByRole("button", { name: /Message actions/ }).click();
+  await row.locator(".message-bubble").waitFor();
+  assert.ok(await row.locator(".message-bubble").evaluate(bubble => bubble.classList.contains("with-inline-time")),
+    "short messages place their timestamp beside the text");
+  await row.getByText(original, { exact: true }).click({ button: "right" });
   let actions = page.getByRole("dialog", { name: "Message actions" });
+  await actions.getByRole("button", { name: "Copy", exact: true }).waitFor();
+  await actions.getByRole("button", { name: "Select", exact: true }).waitFor();
   await actions.getByRole("button", { name: "Thumbs up", exact: true }).click();
   await actions.getByRole("button", { name: "Reply", exact: true }).click();
   await page.locator(".composer-reply").getByText(original, { exact: true }).waitFor();
+  await capture(page, "phase9", "desktop-reply");
   const reply = "I’ll bring the signed route map.";
   const composer = page.locator(".composer textarea");
   await composer.fill(reply);
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   const replyRow = page.locator(".message-line:not(.pending-line)").filter({ has: page.getByText(reply, { exact: true }) });
   await replyRow.locator("blockquote").getByText(original, { exact: true }).waitFor();
+  assert.equal(await replyRow.locator(".message-check[aria-label] svg").count(), 1);
   const initial = await native("conversations/" + conversationId + "/messages", "GET", undefined, owner.accessToken);
   assert.equal(initial.status, 200);
   const records = (await initial.json()).messages;
@@ -150,6 +157,11 @@ test("direct message actions and voluntary group leave work through the web work
   assert.equal(sent.replyTo.id, records.find(message => message.content === original)?.id);
   await replyRow.getByRole("button", { name: /Message actions/ }).click();
   actions = page.getByRole("dialog", { name: "Message actions" });
+  await actions.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByText("Editing message", { exact: true }).waitFor();
+  await capture(page, "phase9", "desktop-edit");
+  await page.getByRole("button", { name: "Cancel edit", exact: true }).click();
+  await replyRow.getByRole("button", { name: /Message actions/ }).click();
   await actions.getByRole("button", { name: "Delete", exact: true }).click();
   await page.getByRole("dialog", { name: "Delete message?" }).getByRole("button", { name: "Delete for everyone", exact: true }).click();
   await page.locator(".message-line.mine").getByText("Message deleted", { exact: true }).waitFor();
