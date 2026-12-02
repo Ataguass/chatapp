@@ -154,6 +154,7 @@ test("direct message actions and voluntary group leave work through the web work
   await page.getByRole("dialog", { name: "Delete message?" }).getByRole("button", { name: "Delete for everyone", exact: true }).click();
   await page.locator(".message-line.mine").getByText("Message deleted", { exact: true }).waitFor();
 
+  await page.getByLabel("More ways to start a chat", { exact: true }).click();
   await page.getByRole("button", { name: "New group", exact: true }).click();
   const createGroup = page.getByRole("dialog", { name: "Create a group" });
   await createGroup.getByLabel("Group name", { exact: true }).fill("Weekend route planning");
@@ -212,8 +213,51 @@ test("new messages move their inbox conversation to the top without switching ch
   await directRow.locator(".unread-count").waitFor();
   assert.equal(await titles.first().textContent(), "Inbox Sender", "latest incoming message moves its chat to the top");
   assert.equal(await heading.textContent(), "Inbox Ordering Group");
+  await page.getByRole("button", { name: "Unread", exact: true }).click();
+  assert.deepEqual(await titles.allTextContents(), ["Inbox Sender"]);
+  await page.getByRole("button", { name: "All chats", exact: true }).click();
 
   await send(group.id, "New group message");
   await page.locator(".message-line").getByText("New group message", { exact: true }).waitFor();
   assert.equal(await titles.first().textContent(), "Inbox Ordering Group", "a newer group message moves it back to the top");
+});
+
+test("the viewport shell exposes keyboard creation and remembers sidebar width", { timeout: 45_000 }, async t => {
+  const login = account();
+  await registerNative(login);
+  const browser = await launchEngine("chromium");
+  t.after(() => browser.close());
+  const context = await browser.newContext({ ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"),
+    viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await page.goto(web);
+  await signIn(page, login);
+  assert.deepEqual(await page.locator(".messenger").evaluate(element => {
+    const box = element.getBoundingClientRect();
+    return [box.width, box.height];
+  }), [1440, 900]);
+
+  const resize = page.getByRole("separator", { name: "Resize conversation list" });
+  const width = Number(await resize.getAttribute("aria-valuenow"));
+  await resize.focus();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(Number(await resize.getAttribute("aria-valuenow")), width + 16);
+  await page.reload();
+  await resize.waitFor();
+  await page.waitForFunction(value => document.querySelector(".inbox-resize")?.getAttribute("aria-valuenow") === String(value), width + 16);
+
+  const create = page.getByLabel("More ways to start a chat", { exact: true });
+  assert.equal(await page.getByRole("button", { name: "New group", exact: true }).isVisible(), false);
+  await create.focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), "New group");
+  await page.keyboard.press("Enter");
+  await page.getByRole("dialog", { name: "Create a group" }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog", { name: "Create a group" }).waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "More ways to start a chat");
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await resize.isVisible(), false);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
 });

@@ -207,6 +207,7 @@ test("group roles, invitations, realtime signals and private media in the browse
   await tab.size(1440);
   await tab.open("#chats");
   await login(tab, credentials);
+  await tab.click('[aria-label="More ways to start a chat"]');
   await tab.button("New group");
   await tab.enter(".group-title-field input", "River walking club");
   await tab.enter('dialog input[aria-label="Search by username"]', outsider.user.username);

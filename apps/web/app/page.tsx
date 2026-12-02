@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent } from "react";
 import { io, type Socket } from "socket.io-client";
 import dynamic from "next/dynamic";
 import type { ConversationPage, ConversationReadCursorEvent, ConversationSummary, MessageDeletedEvent, MessagePage, MessageReactionEvent, PublicMessage, PublicUser } from "@messaging/contracts";
@@ -15,6 +15,7 @@ import { Avatar, ContextActions, Icon, SkeletonList } from "./ui";
 import { ThemePicker } from "./appearance";
 import { TimelineMessages } from "./message-row";
 import { InboxRows, type InboxEntry } from "./inbox-rows";
+import { InboxResize, useInboxWidth } from "./inbox-resize";
 import { AuthScreen } from "./auth-screen";
 import { authError } from "../lib/user-errors";
 import { ApiError } from "../lib/http-error";
@@ -39,6 +40,7 @@ type Workspace = "chats" | "calls" | "settings";
 const navigation = [
   { view: "chats", label: "Chats", icon: "message" },
   { view: "calls", label: "Calls", icon: "phone" },
+  { view: "stories", label: "Stories", icon: "story" },
   { view: "settings", label: "Settings", icon: "settings" },
 ] as const;
 const conversationLink = /^#chat\/([a-f0-9-]{36})$/i;
@@ -86,7 +88,8 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const deliveryAttempts = useRef(new Map<string, string>());
   const observedPositions = useRef(new Map<string, string>());
   const [sidebarQuery, setSidebarQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | "groups">("all");
+  const [filter, setFilter] = useState<"all" | "unread" | "groups">("all");
+  const [inboxWidth, setInboxWidth] = useInboxWidth();
   const [modal, setModal] = useState<ModalMode>(null);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [working, setWorking] = useState(false);
@@ -223,9 +226,9 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const visibleConversations = useMemo(() => {
     const query = sidebarQuery.trim().toLowerCase();
     if (filter === "all" && !query) return inboxEntries;
-    return inboxEntries.filter(entry => (filter === "all" || entry.type === "group") &&
+    return inboxEntries.filter(entry => (filter === "all" || (filter === "groups" ? entry.type === "group" : Boolean(unread[entry.id]))) &&
       (entry.searchName.includes(query) || entry.searchSubtitle.includes(query)));
-  }, [inboxEntries, filter, sidebarQuery]);
+  }, [inboxEntries, filter, sidebarQuery, unread]);
 
   const addConversation = useCallback((conversation: ConversationSummary) => {
     knownConversations.current.add(conversation.id);
@@ -820,7 +823,9 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
   const connectionText = connectionLabel[connectionState];
   const canRetryConnection = connectionState === "offline" || connectionState === "unavailable";
 
-  return <main className={`messenger workspace-${workspace}${selected && workspace === "chats" ? " workspace-has-chat" : ""}${mobileChatOpen ? " mobile-chat-open" : ""}${compact ? " compact-messages" : ""}`}>
+  const unreadChats = inboxEntries.filter(entry => unread[entry.id] > 0).length;
+
+  return <main style={{ "--inbox-width": `${inboxWidth}px` } as CSSProperties} className={`messenger workspace-${workspace}${selected && workspace === "chats" ? " workspace-has-chat" : ""}${mobileChatOpen ? " mobile-chat-open" : ""}${compact ? " compact-messages" : ""}`}>
     <a className="skip-link" href="#main-content" onClick={event => {
       event.preventDefault();
       if (workspace === "chats" && !mobileChatOpen && window.matchMedia("(max-width: 760px)").matches) {
@@ -830,13 +835,16 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     <div className="workspace-rail">
       <a className="rail-brand brand-mark" href="#chats" aria-label="Chatapp"><Icon name="message" size={20} /></a>
       <nav className="workspace-nav" aria-label="Chatapp">
-        {navigation.map(item => <a className="workspace-nav-link" key={item.view} href={`#${item.view}`} title={item.label}
-          aria-current={workspace === item.view ? "page" : undefined} onClick={event => {
-            event.preventDefault(); navigate(item.view);
-          }}><Icon name={item.icon} size={21} /><span>{item.label}</span></a>)}
-        <button className="workspace-nav-link" type="button" title="Stories" aria-haspopup="dialog" onClick={() => setStoriesOpen(true)}>
-          <Icon name="story" size={21} /><span>Stories</span>
-        </button>
+        {navigation.map(item => item.view === "stories"
+          ? <button className="workspace-nav-link" key={item.view} type="button" title={item.label} aria-haspopup="dialog" onClick={() => setStoriesOpen(true)}>
+            <Icon name={item.icon} size={20} /><span>{item.label}</span>
+          </button>
+          : <a className={`workspace-nav-link nav-${item.view}`} key={item.view} href={`#${item.view}`} title={item.label}
+            aria-current={workspace === item.view ? "page" : undefined} onClick={event => {
+              event.preventDefault(); navigate(item.view as Workspace);
+            }}><Icon name={item.icon} size={20} /><span>{item.label}</span>
+            {item.view === "chats" && unreadChats > 0 && <b className="nav-badge" aria-label={`${unreadChats} unread chats`}>{unreadChats > 99 ? "99+" : unreadChats}</b>}
+          </a>)}
       </nav>
       <div className="rail-utility">
         <ThemePicker compact />
@@ -846,17 +854,20 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     {workspace === "chats" && <aside className="chat-sidebar" id="inbox-content" tabIndex={-1} aria-label="Chats">
       <div className="sidebar-top">
         <div className="inbox-heading"><h1>Chats</h1><span className="inbox-count" aria-label={`${conversations.length} chats`}>{conversations.length}</span></div>
-        <button className="icon-button new-chat-button" type="button" aria-label="Start a new chat" title="Start a new chat" onClick={() => setModal("chat")}><Icon name="plus" /></button>
+        <div className="chat-creation">
+          <button className="icon-button new-chat-button" type="button" aria-label="Start a new chat" title="Start a new chat" onClick={() => setModal("chat")}><Icon name="plus" /></button>
+          <ContextActions label="More ways to start a chat" icon="down">{close => <>
+            <button type="button" onClick={() => { close(); setModal("group"); }}><Icon name="users" size={17} /> New group</button>
+            <button type="button" onClick={() => { close(); setInvitation(""); }}><Icon name="message" size={17} /> Join group</button>
+          </>}</ContextActions>
+        </div>
       </div>
       <div className="sidebar-actions">
         <label className="search-box"><Icon name="search" size={18} /><input value={sidebarQuery} onChange={event => setSidebarQuery(event.target.value)} placeholder="Search conversations" aria-label="Search conversations" /></label>
       </div>
-      <div className="inbox-tabs">
-        <button type="button" onClick={() => setModal("group")}><Icon name="users" size={17} /> New group</button>
-        <button type="button" onClick={() => setInvitation("")}>Join group</button>
-      </div>
       <div className="inbox-filters" aria-label="Filter conversations">
         <button className="quiet-button" type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>All chats</button>
+        <button className="quiet-button" type="button" aria-pressed={filter === "unread"} onClick={() => setFilter("unread")}>Unread</button>
         <button className="quiet-button" type="button" aria-pressed={filter === "groups"} onClick={() => setFilter("groups")}>Groups</button>
       </div>
       <div className="conversation-list" role="list" aria-label="Conversations">
@@ -864,12 +875,13 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           drafts={drafts} unread={unread} onSelect={selectConversation} />
         {!visibleConversations.length && inboxState === "loading" && <SkeletonList label="Loading conversations…" />}
         {inboxState === "failed" && <div className="empty-list" role="status"><strong>Conversations couldn't load.</strong><button type="button" className="text-button" onClick={() => retryInbox.current()}>Retry conversations</button></div>}
-        {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name={filter === "groups" ? "users" : "search"} size={22} /></span><strong>{sidebarQuery ? "No matches" : filter === "groups" ? "No groups yet" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : filter === "groups" ? "Create a group or join with an invite." : "Start a chat and say hello."}</p>{!sidebarQuery && <button type="button" className="text-button" onClick={() => setModal(filter === "groups" ? "group" : "chat")}>{filter === "groups" ? "Create a group" : "Find someone"}</button>}</div>}
+        {!visibleConversations.length && inboxState === "ready" && <div className="empty-list"><span className="empty-icon"><Icon name={filter === "groups" ? "users" : "search"} size={22} /></span><strong>{sidebarQuery ? "No matches" : filter === "groups" ? "No groups yet" : filter === "unread" ? "You’re all caught up" : "Your chats will show up here"}</strong><p>{sidebarQuery ? "Try another name or username." : filter === "groups" ? "Create a group or join with an invite." : filter === "unread" ? "New messages will appear here." : "Start a chat and say hello."}</p>{!sidebarQuery && filter !== "unread" && <button type="button" className="text-button" onClick={() => setModal(filter === "groups" ? "group" : "chat")}>{filter === "groups" ? "Create a group" : "Find someone"}</button>}</div>}
       </div>
       <div className="sidebar-bottom"><div role="status" className={`sidebar-state connection-indicator ${socketOnline && !sessionUnavailable ? "is-online" : ""}`}><span />{sessionUnavailable ? "Session check unavailable" : connectionText}</div>
         {sessionUnavailable ? <button type="button" className="sidebar-state text-button" onClick={checkSession}>Retry session</button>
           : canRetryConnection ? <button type="button" className="sidebar-state text-button" onClick={() => retryConnection.current()}>Retry connection</button>
           : <span className="sidebar-user">Signed in as <strong>{user.displayName}</strong></span>}</div>
+      <InboxResize width={inboxWidth} onWidth={setInboxWidth} />
     </aside>}
 
     <section ref={mainContentRef} className={workspace === "chats" ? `chat-panel ${selected ? "has-chat" : ""}` : "workspace-panel"} aria-label={workspace === "chats" ? "Conversation" : workspace === "calls" ? "Calls" : "Settings"} id="main-content" tabIndex={-1}>
@@ -887,9 +899,12 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
       : selected ? <>
         <header className="chat-header">
           <button className="icon-button mobile-back" type="button" aria-label="Back to chats" onClick={() => { navigate("chats"); requestAnimationFrame(() => document.getElementById("inbox-content")?.focus()); }}><Icon name="back" /></button>
-          <Avatar name={conversationName(selected, user.id)} size="md" />
-          <div className="chat-heading"><h2>{conversationName(selected, user.id)}</h2>
+          <div className="chat-identity">
+            <Avatar name={conversationName(selected, user.id)} src={selected.type === "direct" ? selected.participants.find(person => person.id !== user.id)?.avatarUrl : undefined} size="md" />
+            <div className="chat-heading"><h2>{conversationName(selected, user.id)}</h2>
             <span className={typingMembers.length ? "is-typing" : undefined} aria-live="polite">{typingMembers.length ? typingMembers.length > 1 ? `${typingMembers.length} people typing…` : `${typingMembers[0].displayName} is typing…` : conversationSubtitle(selected, user.id)}</span>
+            </div>
+            <button className="identity-action" type="button" aria-label="Open conversation profile" onClick={() => setDetailsOpen(true)} />
           </div>
           <div className="header-tools">
             {selected.type === "direct" && !closedChat && <>
