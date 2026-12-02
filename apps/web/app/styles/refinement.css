@@ -1,15 +1,9 @@
 :root {
-  --page-title: 27px;
-  --section-title: 17px;
-  --surface-stroke: color-mix(in srgb, var(--control-line) 49%, transparent);
-  --surface-glint: color-mix(in srgb, var(--mint-white) 16%, transparent);
-  --glass-veil: color-mix(in srgb, var(--surface) 72%, transparent);
-  --ambient-sage: color-mix(in srgb, var(--sage-green) 23%, var(--page));
-  --panel-shadow: 0 16px 46px -16px rgb(5 31 32 / .38);
-}
-
-body {
-  background: radial-gradient(ellipse at 3% 6%, var(--ambient-sage), transparent 56%), var(--page);
+  --page-title: 23px;
+  --section-title: 16px;
+  --surface-stroke: var(--line);
+  --surface-glint: transparent;
+  --panel-shadow: var(--shadow);
 }
 
 .messenger {
@@ -25,15 +19,9 @@ body {
 .workspace-rail, .chat-sidebar, .chat-header, .composer, .auth-form-wrap, .chat-dialog, .call-panel {
   background: var(--surface);
 }
-@supports (backdrop-filter: blur(1px)) {
-  .chat-header, .composer, .auth-form-wrap, .chat-dialog, .call-panel {
-    background: var(--glass-veil);
-    backdrop-filter: blur(18px);
-  }
-}
 .workspace-rail {
   border-color: var(--surface-stroke); padding-inline: 7px;
-  background: linear-gradient(165deg, var(--selected), var(--surface) 48%);
+  background: var(--rail);
   backdrop-filter: none;
 }
 .rail-brand { width: 41px; height: 41px; border-radius: 13px; }
@@ -43,7 +31,7 @@ body {
 .rail-utility { gap: 6px; }
 .chat-sidebar {
   border-color: var(--surface-stroke);
-  background: linear-gradient(150deg, var(--ambient-sage), var(--surface) 46%);
+  background: var(--sidebar);
   backdrop-filter: none;
 }
 .sidebar-top { min-height: 76px; padding-inline: 19px; }

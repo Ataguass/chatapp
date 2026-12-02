@@ -1,24 +1,3 @@
-/* Solid surfaces are the default. Frosting is applied once per shell boundary. */
-body {
-  background: radial-gradient(ellipse at 12% 0%, var(--selected), transparent 48%), var(--page);
-}
-
-.workspace-rail, .chat-sidebar, .chat-header, .composer, .auth-form-wrap, .chat-dialog, .call-panel {
-  background: var(--surface);
-}
-@supports (backdrop-filter: blur(1px)) {
-  .workspace-rail, .chat-sidebar, .chat-header, .composer, .auth-form-wrap, .chat-dialog, .call-panel {
-    background: var(--glass);
-    backdrop-filter: blur(var(--blur));
-  }
-}
-@media (prefers-reduced-transparency: reduce) {
-  .workspace-rail, .chat-sidebar, .chat-header, .composer, .auth-form-wrap, .chat-dialog, .call-panel {
-    background: var(--surface);
-    backdrop-filter: none;
-  }
-}
-
 .auth-screen {
   position: relative; isolation: isolate; align-items: center; gap: clamp(16px, 4vw, 72px);
   grid-template-columns: minmax(0, .9fr) minmax(0, 1fr);
