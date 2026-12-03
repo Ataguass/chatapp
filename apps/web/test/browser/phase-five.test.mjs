@@ -112,7 +112,8 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
     [direct, "Let's take that route again on Saturday.", peer],
   ]) await create(`conversations/${chat.id}/messages`, { content, clientMessageId: randomUUID() }, actor);
   const primary = await attach(direct, owner, "north-reservoir.png", "image/png", photo);
-  await attach(direct, peer, "trail-reference.png", "image/png", photo);
+  const referenceName = "trail-reference-" + "shoreline".repeat(10) + ".png";
+  await attach(direct, peer, referenceName, "image/png", photo);
   if (video) await attach(direct, owner, "reservoir-clip.mp4", "video/mp4", video);
   await attach(group, owner, "route-notes.pdf", "application/pdf", pdf);
   await attach(group, peer, "morning-at-the-bridge.png", "image/png", photo);
@@ -216,6 +217,17 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
     await desktop.theme("dark");
     await desktop.evaluate("document.querySelector('.chat-dialog-details[open] > header > button')?.click()");
     await desktop.open("#chat/" + direct.id);
+    const reference = `document.querySelector(${JSON.stringify(`button[aria-label="View ${referenceName}"]`)})`;
+    await desktop.waitFor(`!!${reference}`);
+    const referenceLayout = await desktop.evaluate(`(() => {
+      const card = ${reference};
+      const label = card.querySelector("strong");
+      return { bubble:card.closest(".message-bubble").getBoundingClientRect().width,
+        image:card.querySelector("img").getBoundingClientRect().width,
+        labelOverflow:label.scrollWidth > label.clientWidth + 1 };
+    })()`);
+    assert.ok(referenceLayout.bubble <= referenceLayout.image + 21 && !referenceLayout.labelOverflow,
+      "a long filename wraps inside an image-sized bubble · " + JSON.stringify(referenceLayout));
     await desktop.click('button[aria-label="View north-reservoir.png"]');
     const began = performance.now();
     await desktop.waitFor("!!document.querySelector('.viewer-stage .media-asset[data-status=ready] img')?.complete");
@@ -234,7 +246,7 @@ test("Phase 5 responsive design, media and stories on a disposable RC3 backend",
     })).status));
     await desktop.evaluate("document.querySelector('.viewer-stage').focus()");
     await desktop.key("ArrowLeft", 37);
-    await desktop.text("trail-reference.png");
+    await desktop.text(referenceName);
     if (video) {
       await desktop.key("ArrowLeft", 37);
       await desktop.waitFor("document.querySelector('.viewer-stage video')?.readyState >= 1");

@@ -16,7 +16,8 @@ const files = {
   a11y: "test/browser/phase-seven-accessibility.test.mjs",
   compat: "test/browser/phase-seven-compatibility.test.mjs",
   history: "test/browser/phase-seven-history.test.mjs",
-  release: "test/browser/phase-eight-release.test.mjs",
+  release: ["test/browser/phase-eight-release.test.mjs", "test/browser/phase-nine-inbox.test.mjs"],
+  inbox: "test/browser/phase-nine-inbox.test.mjs",
 };
 // Run the media suite separately. Together the suites exceed RC3's local signup budget.
 const suites = process.argv.length > 2 ? process.argv.slice(2) : ["integration", "browser", "design"];

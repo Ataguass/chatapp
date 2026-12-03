@@ -17,6 +17,7 @@
     "test:compat": "node test/support/run-local.mjs compat",
     "test:history": "node test/support/run-local.mjs history",
     "test:release": "node test/support/run-local.mjs release",
+    "test:inbox": "node test/support/run-local.mjs inbox",
     "test": "pnpm run test:unit && node test/support/run-local.mjs"
   },
   "dependencies": {

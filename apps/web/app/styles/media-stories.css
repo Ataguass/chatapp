@@ -1,5 +1,5 @@
 button.attachment-card { width: 100%; border: 0; background: transparent; text-align: start; cursor: pointer; }
-.attachment-card.has-preview { align-items: center; }
+.attachment-card.has-preview { align-items: center; max-inline-size: 290px; }
 .attachment-preview { width: min(100%, 304px); max-height: 220px; background: var(--elevated); }
 .composer-preview { width: 54px; height: 48px; object-fit: cover; border-radius: 8px; flex: none; }
 .composer-file-info { flex: 1; min-width: 0; display: grid; gap: 3px; line-height: 1.35; }

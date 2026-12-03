@@ -1,7 +1,8 @@
 "use client";
 
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import type { ConversationSummary, PublicMessage } from "@messaging/contracts";
+import { orderInboxEntries } from "../lib/inbox-order";
 import { timeLabel } from "./message-row";
 import { Avatar, Icon } from "./ui";
 
@@ -26,10 +27,7 @@ export const InboxRows = memo(function InboxRows({ entries, selectedId, timeline
   typingText: string | null;
   onSelect: (id: string) => void;
 }) {
-  const ordered = entries.map(entry => {
-    const latest = timelines[entry.id]?.at(-1);
-    return { entry, latest, activity: Date.parse(latest?.createdAt ?? entry.createdAt) };
-  }).sort((left, right) => right.activity - left.activity);
+  const ordered = useMemo(() => orderInboxEntries(entries, timelines), [entries, timelines]);
 
   return ordered.map(({ entry: { id, type, name, avatar }, latest }) => {
     const preview = latest?.deletedAt ? "Message deleted" : latest?.content || latest?.attachment?.fileName ||
