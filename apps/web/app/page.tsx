@@ -1074,7 +1074,13 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
     {storiesOpen && <StoriesDialog userId={user.id} onClose={() => setStoriesOpen(false)} />}
     {invitation !== null && <InvitationDialog initialToken={invitation} onClose={() => { setInvitation(null); navigate("chats"); }}
       onJoined={chat => { addConversation(chat); setInvitation(null); selectConversation(chat.id); }} />}
-    {messageAction && <ChatDialog title="Message actions" onClose={() => setMessageAction(null)}>
+    {messageAction && <ChatDialog title="Message actions" presentation="actions" onClose={() => setMessageAction(null)}>
+      {actionMessage && !closedChat && <div className="action-message-preview">
+        <strong>{actionMessage.senderId === user.id ? "You" :
+          selected?.participants.find(person => person.id === actionMessage.senderId)?.displayName ?? "Message"}</strong>
+        <p>{actionMessage.deletedAt ? "Message deleted" :
+          actionMessage.content || actionMessage.attachment?.fileName || "Attachment"}</p>
+      </div>}
       {!closedChat && actionMessage && !actionMessage.deletedAt && <div className="reaction-picker" role="group" aria-label="Reactions">
         {commonReactions.map(([emoji, label]) => {
           const active = actionMessage.reactions?.some(item => item.emoji === emoji && item.reactedByMe) ?? false;
@@ -1091,7 +1097,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
             }}>{emoji}</button>;
         })}
       </div>}
-      <div className="action-stack">
+      <div className="action-stack" role="group" aria-label="Available actions">
         {!closedChat && <button className="quiet-button" type="button" onClick={() => chooseReply(messageAction)}><Icon name="reply" size={17} /> Reply</button>}
         <button className="quiet-button" type="button" onClick={() => openForward([messageAction])}><Icon name="forward" size={17} /> Forward</button>
         {actionMessage?.content && !actionMessage.deletedAt && <button className="quiet-button" type="button" onClick={() => {
@@ -1108,7 +1114,7 @@ function ChatWorkspace({ user, onProfile, onSignedOut, sessionUnavailable, check
           setEditDraft(messageAction.content); setEditTarget(messageAction); setActionError(""); setMessageAction(null); setReplyTarget(null);
           requestAnimationFrame(() => composerRef.current?.focus());
         }}><Icon name="edit" size={17} /> Edit</button>}
-        <button className="danger-button" type="button" onClick={() => { setActionError(""); setDeleteTargets([messageAction]); setMessageAction(null); }}><Icon name="trash" size={17} /> Delete</button>
+        <button className="quiet-button action-delete" type="button" onClick={() => { setActionError(""); setDeleteTargets([messageAction]); setMessageAction(null); }}><Icon name="trash" size={17} /> Delete</button>
       </div>
     </ChatDialog>}
     {!!forwardTargets.length && <ChatDialog title={forwardTargets.length === 1 ? "Forward message" : `Forward ${forwardTargets.length} messages`} onClose={() => { if (!working) setForwardTargets([]); }}>

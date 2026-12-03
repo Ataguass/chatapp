@@ -1,12 +1,13 @@
 "use client";
 
 import { useEffect, useId, useRef, type ReactNode } from "react";
+import { Icon } from "./ui";
 
 export function ChatDialog({ title, onClose, children, presentation = "modal" }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
-  presentation?: "modal" | "details" | "viewer" | "story";
+  presentation?: "modal" | "details" | "viewer" | "story" | "actions";
 }) {
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -31,7 +32,9 @@ export function ChatDialog({ title, onClose, children, presentation = "modal" }:
     onCancel={event => { event.preventDefault(); onClose(); }}>
     <header className="chat-dialog-header">
       <h2 id={titleId}>{title}</h2>
-      <button type="button" className="quiet-button" onClick={onClose}>Close</button>
+      {presentation === "actions"
+        ? <button type="button" className="quiet-button action-panel-close" aria-label="Close" onClick={onClose}><Icon name="close" size={19} /></button>
+        : <button type="button" className="quiet-button" onClick={onClose}>Close</button>}
     </header>
     {children}
   </dialog>;

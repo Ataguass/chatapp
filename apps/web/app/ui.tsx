@@ -20,6 +20,9 @@ export const Icon = memo(function Icon({ name, size = 20 }: { name: string; size
   const common = { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true as const };
   const paths: Record<string, ReactNode> = {
     settings: <><path d="M10 3h4l1 3 3 1 2-1 2 4-2 2v2l2 2-2 4-3-1-2 1-1 3h-4l-1-3-3-1-2 1-2-4 2-2v-2L2 10l2-4 3 1 2-1z"/><circle cx="12" cy="13" r="3"/></>,
+    person: <><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2"/></>,
+    bell: <><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 7H4c0-1 2-2 2-7M10 20a2 2 0 0 0 4 0"/></>,
+    devices: <><path d="M13 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v1M7 21h6"/><rect x="16" y="10" width="6" height="11" rx="1.5"/></>,
     reply: <path d="m10 7-6 5 6 5v-4h3a6 6 0 0 1 6 5c1-6-1-9-6-9h-3z"/>,
     forward: <path d="m14 7 6 5-6 5v-4h-3a6 6 0 0 0-6 5c-1-6 1-9 6-9h3z"/>,
     more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,

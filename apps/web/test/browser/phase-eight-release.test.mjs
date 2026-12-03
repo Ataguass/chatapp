@@ -32,6 +32,12 @@ test("web registration, profile, password change, device revoke and recovery cod
   await page.locator(".messenger").waitFor();
 
   await settings();
+  const profileSave = page.getByRole("button", { name: "Save profile", exact: true });
+  assert.equal(await profileSave.isDisabled(), true, "the saved profile has no changes to submit");
+  await page.getByLabel("Display name", { exact: true }).fill("An unsaved name");
+  await page.getByRole("button", { name: "Discard changes", exact: true }).click();
+  assert.equal(await page.getByLabel("Display name", { exact: true }).inputValue(), "Sofia Patel");
+  assert.equal(await profileSave.isDisabled(), true);
   await page.getByLabel("Display name", { exact: true }).fill("Sofia Iyer");
   await page.getByLabel("Bio", { exact: true }).fill("Weekend hiking and photography.");
   await page.getByRole("button", { name: "Save profile" }).click();
@@ -114,7 +120,7 @@ test("direct message actions and voluntary group leave work through the web work
   const peer = await registerNative({ ...peerLogin, displayName: "Rowan Ellis" });
   const browser = await launchEngine("chromium");
   t.after(() => browser.close());
-  const options = { ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"), viewport: { width: 1280, height: 900 } };
+  const options = { ignoreHTTPSErrors: web.startsWith("https://127.0.0.1:"), viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" };
   const context = await browser.newContext(options);
   const page = await context.newPage();
   await page.goto(web);
@@ -136,6 +142,8 @@ test("direct message actions and voluntary group leave work through the web work
     "short messages place their timestamp beside the text");
   await row.getByText(original, { exact: true }).click({ button: "right" });
   let actions = page.getByRole("dialog", { name: "Message actions" });
+  await actions.getByText(original, { exact: true }).waitFor({ timeout: 2000 });
+  assert.ok((await actions.boundingBox()).width <= 380, "desktop actions use a compact panel");
   await actions.getByRole("button", { name: "Copy", exact: true }).waitFor();
   await actions.getByRole("button", { name: "Select", exact: true }).waitFor();
   await actions.getByRole("button", { name: "Thumbs up", exact: true }).click();
@@ -163,8 +171,20 @@ test("direct message actions and voluntary group leave work through the web work
   assert.ok(records.find(message => message.content === original)?.reactions.some(reaction => reaction.count === 1));
   const sent = records.find(message => message.content === reply);
   assert.equal(sent.replyTo.id, records.find(message => message.content === original)?.id);
-  await replyRow.getByRole("button", { name: /Message actions/ }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileTrigger = replyRow.getByRole("button", { name: /Message actions/ });
+  await mobileTrigger.press("Enter");
   actions = page.getByRole("dialog", { name: "Message actions" });
+  await actions.getByText(reply, { exact: true }).waitFor();
+  await page.waitForFunction(dialog => {
+    const bounds = dialog.getBoundingClientRect();
+    return bounds.width <= innerWidth && Math.abs(bounds.bottom - innerHeight) <= 2;
+  }, await actions.elementHandle(), { timeout: 3000 });
+  await page.keyboard.press("Escape");
+  await actions.waitFor({ state: "hidden" });
+  await page.waitForFunction(button => document.activeElement === button, await mobileTrigger.elementHandle(), { timeout: 3000 });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await mobileTrigger.click();
   await actions.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByText("Editing message", { exact: true }).waitFor();
   await capture(page, "phase9", "desktop-edit");
