@@ -8,7 +8,7 @@ import { account, native, registerNative, web } from "../support/accounts.mjs";
 
 const screenshotDir = process.env.WEB_DESIGN_SCREENSHOTS;
 
-test("Forest workspace design with the disposable RC3 backend", { timeout: 100_000 }, async t => {
+test("Chatapp workspace design with the disposable RC3 backend", { timeout: 100_000 }, async t => {
   const credentials = account();
   const owner = await registerNative({ ...credentials, displayName: "Maya Chen" });
   const person = (displayName, handle) => ({ ...account(), displayName, username: handle + "_" + randomUUID().slice(0, 4) });
@@ -84,7 +84,7 @@ test("Forest workspace design with the disposable RC3 backend", { timeout: 100_0
       }).observe({type: "paint", buffered: true});` });
     await send("Page.navigate", { url: web + "/#chat/" + direct.id });
     await waitFor("!!document.querySelector('.auth-form')");
-    assert.equal(await evaluate("getComputedStyle(document.body).backgroundColor"), "rgb(218, 241, 222)");
+    assert.equal(await evaluate("getComputedStyle(document.body).backgroundColor"), "rgb(243, 245, 245)");
     await preference("dark");
     await waitFor("document.documentElement.dataset.theme === 'dark'");
     await send("Page.reload");
@@ -103,7 +103,7 @@ test("Forest workspace design with the disposable RC3 backend", { timeout: 100_0
     await button("Sign in");
     await preference("system");
     await media("dark");
-    await waitFor("!document.documentElement.dataset.theme && getComputedStyle(document.body).backgroundColor === 'rgb(5, 31, 32)'");
+    await waitFor("!document.documentElement.dataset.theme && getComputedStyle(document.body).backgroundColor === 'rgb(17, 18, 20)'");
     await viewport(1440);
     await enter(".auth-form input[autocomplete=username]", credentials.username);
     await enter(".auth-form input[type=password]", credentials.password);

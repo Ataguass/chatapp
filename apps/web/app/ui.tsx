@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { memo, useRef, useState, type ReactNode } from "react";
 
 function initials(name: string) {
   return name.trim().split(/\s+/).slice(0, 2).map(part => part.charAt(0).toUpperCase()).join("") || "?";
@@ -16,7 +16,7 @@ export function Avatar({ name, size = "md", online = false, src }: { name: strin
   </span>;
 }
 
-export function Icon({ name, size = 20 }: { name: string; size?: number }) {
+export const Icon = memo(function Icon({ name, size = 20 }: { name: string; size?: number }) {
   const common = { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true as const };
   const paths: Record<string, ReactNode> = {
     settings: <><path d="M10 3h4l1 3 3 1 2-1 2 4-2 2v2l2 2-2 4-3-1-2 1-1 3h-4l-1-3-3-1-2 1-2-4 2-2v-2L2 10l2-4 3 1 2-1z"/><circle cx="12" cy="13" r="3"/></>,
@@ -55,7 +55,7 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
     message: <><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z" /></>,
   };
   return <svg {...common}>{paths[name] ?? paths.message}</svg>;
-}
+});
 
 export function ContextActions({ label, children, icon = "more", className = "" }: {
   label: string;

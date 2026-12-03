@@ -229,10 +229,21 @@ test("local browser engine compatibility against the isolated RC3 backend", { ti
         await guest.goto(web + "/#chat/" + direct.id);
         await signIn(guest, peerCredentials);
         await waitConnected(guest);
+        // Exercise both initiating surfaces independently of the first caller's RC3 cooldown.
         for (const kind of ["voice", "video"]) {
-          await page.getByRole("button", { name: kind === "voice" ? "Voice call" : "Video call", exact: true }).click();
-          await guest.locator(".call-panel [role=status]").filter({ hasText: /^Incoming$/ }).waitFor();
-          await guest.getByRole("button", { name: "Accept", exact: true }).click();
+          const [caller, callee] = kind === "voice" ? [page, guest] : [guest, page];
+          await caller.getByRole("button", { name: kind === "voice" ? "Voice call" : "Video call", exact: true }).click();
+          try {
+            await callee.locator(".call-panel [role=status]").filter({ hasText: /^Incoming$/ }).waitFor();
+          } catch (error) {
+            const endpoints = await Promise.all([caller, callee].map(tab => tab.evaluate(() => {
+              const panel = document.querySelector(".call-panel");
+              return { phase: panel?.getAttribute("data-call-phase"), status: panel?.querySelector("[role=status]")?.textContent,
+                feedback: document.querySelector(".app-toast")?.textContent };
+            })));
+            throw new Error(kind + " invitation did not appear: " + JSON.stringify(endpoints), { cause: error });
+          }
+          await callee.getByRole("button", { name: "Accept", exact: true }).click();
           await Promise.all([page.locator(".call-panel [role=status]").filter({ hasText: /^Connected$/ }).waitFor(),
             guest.locator(".call-panel [role=status]").filter({ hasText: /^Connected$/ }).waitFor()]);
           if (kind === "video") {
@@ -251,9 +262,8 @@ test("local browser engine compatibility against the isolated RC3 backend", { ti
               assert.deepEqual(violations, [], "Call panel accessibility rules");
             }
           }
-          await page.getByRole("button", { name: "End call", exact: true }).click();
-          await guest.locator(".call-panel").waitFor({ state: "hidden" });
-          if (kind === "voice") await delay(3300);
+          await caller.getByRole("button", { name: "End call", exact: true }).click();
+          await Promise.all([caller, callee].map(tab => tab.locator(".call-panel").waitFor({ state: "hidden" })));
         }
         entry.capabilities.callVerification = "Local voice connected and remote video decoded in two synthetic contexts";
       } finally { await guestContext.close(); }

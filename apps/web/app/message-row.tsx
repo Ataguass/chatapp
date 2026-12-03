@@ -104,11 +104,34 @@ const MessageRow = memo(function MessageRow({ message, mine, author, group, grou
   onActions: (message: PublicMessage) => void;
   onOpenMedia: (id: string) => void;
 }) {
-  const attachment = !message.deletedAt ? message.attachment : null;
-  const download = attachment ? privateMediaUrl(attachment.downloadPath) : null;
-  const time = timeLabel(message.createdAt);
-  const inlineTime = !attachment && !message.deletedAt && !message.replyTo && !message.forwarded &&
-    !message.reactions?.length && !!message.content && message.content.length <= 96 && !message.content.includes("\n");
+  const { inlineTime, time, content } = useMemo(() => {
+    const attachment = message.deletedAt ? null : message.attachment;
+    const download = attachment ? privateMediaUrl(attachment.downloadPath) : null;
+    const inlineTime = !attachment && !message.deletedAt && !message.replyTo && !message.forwarded &&
+      !message.reactions?.length && !!message.content && message.content.length <= 44 && !message.content.includes("\n");
+    const time = timeLabel(message.createdAt);
+    return { inlineTime, time, content: <>
+          {!message.deletedAt && message.forwarded && <span className="forwarded-label"><Icon name="forward" size={13} /> Forwarded</span>}
+          {!message.deletedAt && message.replyTo && <blockquote className="message-reply">
+            <strong>{replyAuthor}</strong><span>{message.replyTo.deletedAt ? "Message deleted" : message.replyTo.content || "Attachment"}</span>
+          </blockquote>}
+          {message.deletedAt ? <em>Message deleted</em> : message.content && <p>{message.content}</p>}
+          {attachment && (download ? message.type === "image" || message.type === "video"
+            ? <button type="button" className={`attachment-card${message.type === "image" ? " has-preview" : ""}`} aria-label={`View ${attachment.fileName}`}
+                onClick={() => onOpenMedia(attachment.id)}>
+                {message.type === "image" && <img className="attachment-preview" src={download} alt="" loading="lazy" decoding="async" onError={event => { event.currentTarget.hidden = true; }} />}
+                <span className="attachment-icon"><Icon name={message.type === "image" ? "image" : "play"} /></span>
+                <span><strong>{attachment.fileName}</strong><small>{formatMediaSize(attachment.sizeBytes)}</small></span>
+              </button>
+            : <a className="attachment-card" href={download} target="_blank" rel="noreferrer">
+                <span className="attachment-icon"><Icon name="paperclip" /></span>
+                <span><strong>{attachment.fileName}</strong><small>{attachment.contentType} · {formatMediaSize(attachment.sizeBytes)}</small></span>
+              </a> : <small>Attachment unavailable</small>)}
+          {!message.deletedAt && message.reactions?.length > 0 && <ul className="message-reactions" aria-label="Reactions">
+            {message.reactions.map(({ emoji, count, reactedByMe }) => <li key={emoji} aria-label={`${emoji}, ${count}${reactedByMe ? ", including you" : ""}`}>{emoji} {count}</li>)}
+          </ul>}
+    </> };
+  }, [message, replyAuthor, onOpenMedia]);
   return <article className={`message-line ${mine ? "mine" : "theirs"}${checked ? " message-selected" : ""}${grouped ? " is-grouped" : ""}`}
     onContextMenu={event => {
       if (selecting || working || message.deletedAt || window.getSelection()?.toString() ||
@@ -124,25 +147,7 @@ const MessageRow = memo(function MessageRow({ message, mine, author, group, grou
     <div className="message-stack">
       {!mine && group && !grouped && <span className="message-author">{author}</span>}
       <div className={`message-bubble${inlineTime ? " with-inline-time" : ""}`}>
-        {!message.deletedAt && message.forwarded && <span className="forwarded-label"><Icon name="forward" size={13} /> Forwarded</span>}
-        {!message.deletedAt && message.replyTo && <blockquote className="message-reply">
-          <strong>{replyAuthor}</strong><span>{message.replyTo.deletedAt ? "Message deleted" : message.replyTo.content || "Attachment"}</span>
-        </blockquote>}
-        {message.deletedAt ? <em>Message deleted</em> : message.content && <p>{message.content}</p>}
-        {attachment && (download ? message.type === "image" || message.type === "video"
-          ? <button type="button" className={`attachment-card${message.type === "image" ? " has-preview" : ""}`} aria-label={`View ${attachment.fileName}`}
-              onClick={() => onOpenMedia(attachment.id)}>
-              {message.type === "image" && <img className="attachment-preview" src={download} alt="" loading="lazy" decoding="async" onError={event => { event.currentTarget.hidden = true; }} />}
-              <span className="attachment-icon"><Icon name={message.type === "image" ? "image" : "play"} /></span>
-              <span><strong>{attachment.fileName}</strong><small>{formatMediaSize(attachment.sizeBytes)}</small></span>
-            </button>
-          : <a className="attachment-card" href={download} target="_blank" rel="noreferrer">
-              <span className="attachment-icon"><Icon name="paperclip" /></span>
-              <span><strong>{attachment.fileName}</strong><small>{attachment.contentType} · {formatMediaSize(attachment.sizeBytes)}</small></span>
-            </a> : <small>Attachment unavailable</small>)}
-        {!message.deletedAt && message.reactions?.length > 0 && <ul className="message-reactions" aria-label="Reactions">
-          {message.reactions.map(({ emoji, count, reactedByMe }) => <li key={emoji} aria-label={`${emoji}, ${count}${reactedByMe ? ", including you" : ""}`}>{emoji} {count}</li>)}
-        </ul>}
+        {content}
         <span className="message-time">{message.editedAt && !message.deletedAt && <span>Edited</span>}<time dateTime={message.createdAt}>{time}</time>{mine && <ReceiptMark label={receipt} />}</span>
       </div>
     </div>
@@ -152,11 +157,5 @@ const MessageRow = memo(function MessageRow({ message, mine, author, group, grou
 function ReceiptMark({ label }: { label: string }) {
   const read = label.startsWith("Read");
   const double = read || label.startsWith("Delivered");
-  return <span className={`message-check${read ? " is-read" : ""}`} role="img" title={label} aria-label={label}>
-    <svg aria-hidden="true" viewBox="0 0 20 14" width="17" height="13" fill="none" stroke="currentColor" strokeWidth="1.7"
-      strokeLinecap="round" strokeLinejoin="round">
-      <path d={double ? "m1.5 7 3 3 6-6m-2 3 3 3 6-6" : "m4.5 7 3 3 6-6"} />
-      {read && <circle cx="17" cy="11" r="1.3" fill="currentColor" stroke="none" />}
-    </svg>
-  </span>;
+  return <span className={`message-check${read ? " is-read" : double ? " is-double" : ""}`} role="img" title={label} aria-label={label}>{double ? "✓✓" : "✓"}</span>;
 }

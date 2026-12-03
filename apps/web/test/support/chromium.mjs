@@ -27,12 +27,18 @@ export async function openChromium(options = {}) {
   const events = new Map();
   let nextId = 0;
   async function close() {
-    if (options.profile && socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
-      socket.send(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, method: "Browser.close" }));
-      // Closing a persistent profile flushes its storage before the next browser opens it.
-      await Promise.race([done, delay(5000)]);
+    if (socket?.readyState === WebSocket.OPEN) {
+      // The Windows launcher can exit before the actual browser does.
+      const disconnected = once(socket, "close");
+      try {
+        socket.send(JSON.stringify({ id: Number.MAX_SAFE_INTEGER, method: "Browser.close" }));
+        await Promise.race([disconnected, delay(5000)]);
+      } finally {
+        socket.close();
+      }
+    } else {
+      socket?.close();
     }
-    socket?.close();
     if (browser.pid && browser.exitCode === null) browser.kill();
     await Promise.race([done, delay(3000)]);
     if (!options.profile) await rm(profile, { force: true, recursive: true, maxRetries: 5, retryDelay: 150 });

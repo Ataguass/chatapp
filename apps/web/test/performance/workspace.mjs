@@ -283,7 +283,7 @@ try {
       const receipt = await b.change(() => event("receipt"), () => latest()?.querySelector('[aria-label="Read"]'));
       const incoming = await b.change(() => event("incoming"), () => b.rows() === 5001);
       const unread = await b.change(() => event("unread"), () => document.querySelector(".unread-count")?.textContent === "1");
-      const added = await b.change(() => event("conversation"), () => document.querySelector(".conversation-title")?.textContent === "New project chat");
+      const added = await b.change(() => event("conversation"), () => [...document.querySelectorAll(".conversation-title")].some(title => title.textContent === "New project chat"));
       const searchBox = document.querySelector('[aria-label="Search conversations"]');
       const search = await b.change(() => b.input(searchBox, "Weekend walking club"), () => b.conversations() === 1);
       const selection = await b.change(() => document.querySelector(".conversation-row").click(), () =>

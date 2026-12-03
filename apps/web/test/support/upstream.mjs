@@ -5,8 +5,9 @@ import { setTimeout as delay } from "node:timers/promises";
 export async function startUpstream(origin) {
   const target = new URL(origin);
   if (target.hostname !== "127.0.0.1" || target.protocol !== "http:") throw new Error("Use a disposable loopback RC3 backend");
-  const faults = { authUnavailable: false, refreshUnavailable: false, delayRefresh: false,
+  const defaultFaults = { authUnavailable: false, refreshUnavailable: false, delayRefresh: false,
     loseMessageResponse: false, historyUnavailable: false, slowHistory: false, messageWriteUnavailable: false, holdUpload: false };
+  const faults = { ...defaultFaults };
   const metrics = { refreshes: 0, lostResponses: 0, heldUploads: 0 };
   const server = createServer(async (req, res) => {
     try {
@@ -78,5 +79,9 @@ export async function startUpstream(origin) {
     }
   });
   await new Promise((resolve, reject) => server.listen(0, "127.0.0.1", resolve).once("error", reject));
-  return { origin: "http://127.0.0.1:" + server.address().port, close: () => server.close() };
+  return {
+    origin: "http://127.0.0.1:" + server.address().port,
+    resetFaults: () => Object.assign(faults, defaultFaults),
+    close: () => server.close(),
+  };
 }

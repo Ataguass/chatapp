@@ -148,7 +148,15 @@ test("direct message actions and voluntary group leave work through the web work
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   const replyRow = page.locator(".message-line:not(.pending-line)").filter({ has: page.getByText(reply, { exact: true }) });
   await replyRow.locator("blockquote").getByText(original, { exact: true }).waitFor();
-  assert.equal(await replyRow.locator(".message-check[aria-label] svg").count(), 1);
+  const receipt = replyRow.getByRole("img", { name: /^(Sent|Delivered|Read)/ });
+  assert.ok(await receipt.evaluate(mark => {
+    const time = mark.parentElement?.querySelector("time")?.getBoundingClientRect();
+    const bounds = mark.getBoundingClientRect();
+    const bubble = mark.closest(".message-bubble")?.getBoundingClientRect();
+    return /^✓{1,2}$/.test(mark.textContent ?? "") && bounds.width > 0 && bounds.height > 0 &&
+      time && bubble && bounds.left >= time.right && bounds.right <= bubble.right &&
+      bounds.top >= bubble.top && bounds.bottom <= bubble.bottom;
+  }), "the accessible receipt has a rendered visual mark beside the timestamp");
   const initial = await native("conversations/" + conversationId + "/messages", "GET", undefined, owner.accessToken);
   assert.equal(initial.status, 200);
   const records = (await initial.json()).messages;
@@ -213,7 +221,7 @@ test("new messages move their inbox conversation to the top without switching ch
   const direct = await create("conversations/direct", { userId: viewer.user.id });
   await send(direct.id, "Earlier direct message");
   const group = await create("conversations/groups", { title: "Inbox Ordering Group", userIds: [viewer.user.id] });
-  await send(group.id, "Earlier group message");
+  const earlierGroup = await send(group.id, "Earlier group message");
 
   const browser = await launchEngine("chromium");
   t.after(() => browser.close());
@@ -229,19 +237,21 @@ test("new messages move their inbox conversation to the top without switching ch
   const heading = page.locator(".chat-heading h2");
   assert.equal(await titles.first().textContent(), "Inbox Ordering Group");
 
-  await send(direct.id, "New direct message");
+  const newerDirect = await send(direct.id, "New direct message");
   const directRow = page.locator(".conversation-row").filter({ has: page.getByText("Inbox Sender", { exact: true }) });
   await directRow.getByText("New direct message", { exact: true }).waitFor();
   await directRow.locator(".unread-count").waitFor();
-  assert.equal(await titles.first().textContent(), "Inbox Sender", "latest incoming message moves its chat to the top");
+  assert.equal(await titles.first().textContent(), "Inbox Sender",
+    "latest incoming message moves its chat to the top (RC3 direct " + newerDirect.createdAt + ", previous group " + earlierGroup.createdAt + ")");
   assert.equal(await heading.textContent(), "Inbox Ordering Group");
   await page.getByRole("button", { name: "Unread", exact: true }).click();
   assert.deepEqual(await titles.allTextContents(), ["Inbox Sender"]);
   await page.getByRole("button", { name: "All chats", exact: true }).click();
 
-  await send(group.id, "New group message");
+  const newerGroup = await send(group.id, "New group message");
   await page.locator(".message-line").getByText("New group message", { exact: true }).waitFor();
-  assert.equal(await titles.first().textContent(), "Inbox Ordering Group", "a newer group message moves it back to the top");
+  assert.equal(await titles.first().textContent(), "Inbox Ordering Group",
+    "a newer group message moves it back to the top (RC3 group " + newerGroup.createdAt + ", previous direct " + newerDirect.createdAt + ")");
 });
 
 test("the viewport shell exposes keyboard creation and remembers sidebar width", { timeout: 45_000 }, async t => {

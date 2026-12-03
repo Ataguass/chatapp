@@ -71,6 +71,7 @@ try {
   }
   if (!reachable) throw new Error("Local Next process did not become ready");
   for (const suite of suites) {
+    upstream.resetFaults();
     const test = spawn(process.execPath, ["--test", "--test-concurrency=1", ...[files[suite]].flat()], { env, stdio: "inherit", windowsHide: true });
     const [code] = await once(test, "exit");
     if (code !== 0) process.exitCode = code ?? 1;

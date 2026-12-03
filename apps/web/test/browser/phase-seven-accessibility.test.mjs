@@ -223,14 +223,21 @@ test("WCAG rule scans, keyboard operation and viewport regression on populated R
             const box = element.getBoundingClientRect();
             return box.width > 0 && box.height > 0 && box.left >= -1 && box.right <= innerWidth + 1 && box.bottom <= innerHeight + 1;
           };
-          return { documentFits: document.documentElement.scrollWidth <= innerWidth + 1, composerFits: within(composer),
+          const filters = document.querySelector(".inbox-filters");
+          const filtersFit = !filters?.clientWidth || filters.scrollWidth <= filters.clientWidth + 1 &&
+            [...filters.querySelectorAll("button")].every(button => {
+              const label = document.createRange();
+              label.selectNodeContents(button);
+              return label.getClientRects().length === 1;
+            });
+          return { documentFits: document.documentElement.scrollWidth <= innerWidth + 1, composerFits: within(composer), filtersFit,
             sendFits: within(send), transcriptFits: transcript.scrollWidth <= transcript.clientWidth + 1,
             sendWidth: Math.round(send.getBoundingClientRect().width), sendHeight: Math.round(send.getBoundingClientRect().height),
             sendBottom: Math.round(send.getBoundingClientRect().bottom), actualHeight: innerHeight };
         });
         viewportResults.push({ theme, width, height, equivalentDesktopZoom: zoom, ...result });
         if (!baseline) {
-          assert.deepEqual([result.documentFits, result.composerFits, result.sendFits, result.transcriptFits], [true, true, true, true],
+          assert.deepEqual([result.documentFits, result.composerFits, result.sendFits, result.transcriptFits, result.filtersFit], [true, true, true, true, true],
             theme + " " + width + "x" + height + " CSS px" + (zoom === 2 ? " for the 200% desktop zoom equivalent" : ""));
           assert.ok(result.sendWidth >= 44 && result.sendHeight >= 44, "Composer send target is at least 44 CSS px");
         }

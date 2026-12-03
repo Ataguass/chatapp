@@ -19,8 +19,37 @@
 .message-bubble .message-time { min-width: 0; align-items: center; margin-top: 3px; padding: 0; gap: 5px; }
 .with-inline-time > .message-time { flex: none; margin: 0; margin-inline-start: auto; }
 .mine .message-time { color: var(--outgoing-muted); }
-.message-check { display: inline-flex; align-items: center; flex: none; }
+.mine:not(.pending-line) .message-time {
+  position: relative;
+  padding-inline-end: 22px;
+}
+.mine .message-time .message-check {
+  position: absolute;
+  inset-inline-end: 0;
+  align-self: center;
+  contain: strict;
+}
+.message-check {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  align-items: center;
+  inline-size: 17px;
+  block-size: 13px;
+  font: 700 11px/1 "Segoe UI Symbol", ui-sans-serif, system-ui, sans-serif;
+}
+.message-check:is(.is-double,.is-read) { justify-content: start; letter-spacing: -.27em; }
 .message-check.is-read { color: var(--read-receipt); }
+.message-check.is-read::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 2px auto;
+  inline-size: 2px;
+  block-size: 2px;
+  border-radius: 50%;
+  background: currentColor;
+}
 .message-time.failed { font-weight: 650; }
 .message-time.failed svg { color: var(--danger); }
 .chat-date { margin-block: 10px 9px; }
@@ -50,6 +79,7 @@
 @media (forced-colors: active) {
   .message-bubble, .mine .message-bubble { border: 1px solid CanvasText; }
   .message-line .message-menu { opacity: 1; }
+  .message-check { color: CanvasText; }
 }
 @media (max-width: 760px) {
   .message-scroll { padding: 10px max(10px, env(safe-area-inset-right)) 10px max(10px, env(safe-area-inset-left)); }

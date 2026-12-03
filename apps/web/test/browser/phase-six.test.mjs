@@ -130,13 +130,33 @@ test("two independent Edge profiles use real RC3 signaling and local WebRTC medi
 
   function history(user) { return native("calls/history", "GET", undefined, user.accessToken).then(response => response.json()); }
   let lastStart = -Infinity;
-  async function start(kind, waitIncoming = true) {
+  async function start(kind, waitIncoming = true, caller = a) {
     const remaining = 3300 - (performance.now() - lastStart);
     if (remaining > 0) await delay(remaining);
-    await a.click(kind === "voice" ? "Voice call" : "Video call");
-    await a.phase("ringing");
+    await caller.evaluate(`(() => {
+      window.callAuditObserver?.disconnect();
+      window.callAuditFeedback = [];
+      const seen = new Set();
+      window.callAuditObserver = new MutationObserver(() => {
+        const note = document.querySelector(".app-toast")?.textContent;
+        const phase = document.querySelector(".call-panel")?.dataset.callPhase;
+        const entry = JSON.stringify({ note, phase });
+        if ((note || phase) && !seen.has(entry)) {
+          seen.add(entry);
+          window.callAuditFeedback.push(entry);
+        }
+      });
+      window.callAuditObserver.observe(document.body, { subtree: true, attributes: true, childList: true });
+    })()`);
+    await caller.click(kind === "voice" ? "Voice call" : "Video call");
+    try {
+      await caller.phase("ringing");
+    } catch (error) {
+      const feedback = await caller.evaluate("window.callAuditFeedback");
+      throw new Error(kind + " did not ring. Observed states " + JSON.stringify(feedback), { cause: error });
+    } finally { await caller.evaluate("window.callAuditObserver?.disconnect()"); }
     lastStart = performance.now();
-    if (waitIncoming) await b.phase("incoming");
+    if (waitIncoming) await (caller === a ? b : a).phase("incoming");
   }
   async function end(side = a, label = "End call") {
     await side.click(label);
@@ -308,8 +328,9 @@ test("two independent Edge profiles use real RC3 signaling and local WebRTC medi
     });
 
     await t.test("API restart ends connected media and history identifies interruption", async () => {
-      await start("voice");
-      await b.click("Accept");
+      // The other peer's socket starts this independent case after the missed invitation.
+      await start("voice", true, b);
+      await a.click("Accept");
       await Promise.all([a.phase("active"), b.phase("active"), a.rtp("audio")]);
       await restartFixtureApi("chatapp-web6-verification");
       await Promise.all([a.clear(), b.clear()]);
